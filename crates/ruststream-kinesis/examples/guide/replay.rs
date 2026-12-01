@@ -62,7 +62,6 @@ struct Projections {
 async fn project_balance(
     posting: &Posting,
     ctx: &mut Context<'_, KinesisContext, Projections>,
-    Ctx(seeker): Ctx<SeekHandle>,
 ) -> HandlerOutcome {
     let applied = ctx
         .state()
@@ -79,7 +78,12 @@ async fn project_balance(
         posting.revision,
         "new revision, rebuilding the balances"
     );
-    if seeker.seek(KinesisPosition::horizon()).await.is_err() {
+    if ctx
+        .context(SeekHandle)
+        .seek(KinesisPosition::horizon())
+        .await
+        .is_err()
+    {
         return HandlerOutcome::retry();
     }
     HandlerOutcome::ack()
