@@ -9,8 +9,7 @@
     clippy::cast_sign_loss,
     // Each run starts the service on the runtime that measures it; the app's cold path carries
     // no `Send`.
-    clippy::future_not_send,
-    clippy::significant_drop_tightening
+    clippy::future_not_send
 )]
 //! What this crate costs over the `aws-sdk-kinesis` client it wraps, and what the runtime costs
 //! over this crate.
