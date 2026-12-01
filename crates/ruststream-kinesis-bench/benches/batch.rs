@@ -6,7 +6,8 @@
     unused_qualifications,
     unreachable_pub,
     clippy::must_use_candidate,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    clippy::significant_drop_tightening
 )]
 //! Consuming in batches of 64: the batch size becomes the `GetRecords` limit, so each read
 //! fetches one batch, the handler takes a slice, and the runtime settles every record in it.

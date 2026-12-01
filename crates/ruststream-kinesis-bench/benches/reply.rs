@@ -6,7 +6,8 @@
     unused_qualifications,
     unreachable_pub,
     clippy::must_use_candidate,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    clippy::significant_drop_tightening
 )]
 //! Replying: the handler returns a value, the runtime encodes it and hands it to the publisher
 //! this crate's default policy pairs, which resolves the record's partition key and sends it with
