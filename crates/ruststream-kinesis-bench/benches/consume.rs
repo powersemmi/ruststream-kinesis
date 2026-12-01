@@ -6,7 +6,8 @@
     unused_qualifications,
     unreachable_pub,
     clippy::must_use_candidate,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    clippy::significant_drop_tightening
 )]
 //! Consuming a small JSON body: the shard reader fetches the records with `GetRecords`, the
 //! dispatcher decodes each into a struct, the handler reads a field, and the runtime acks it,
