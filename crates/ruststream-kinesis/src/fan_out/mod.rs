@@ -397,6 +397,12 @@ where
 impl<Env: Envelope> ConnectedKinesisBroker<Env> {
     /// Opens a fan-out subscription: validates the descriptor, claims the stream, makes sure the
     /// stream and the consumer exist, then opens the shard readers on a client of their own.
+    // Without the `testing` feature a connection link has one variant; the match keeps the
+    // in-process arm's place for when the feature is on.
+    #[cfg_attr(
+        not(feature = "testing"),
+        allow(clippy::infallible_destructuring_match)
+    )]
     pub(crate) async fn subscribe_fan_out<Named: ChooseEnvelope<Env>>(
         &self,
         descriptor: KinesisFanOut<Named>,

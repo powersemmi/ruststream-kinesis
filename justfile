@@ -114,7 +114,7 @@ bench-code *ARGS: brokers-up
     if [ -n "$baseline" ]; then
         limits=(--callgrind-limits='ir=2.0%')
     fi
-    benches=(-p ruststream-kinesis-bench --bench consume --bench reply --bench batch)
+    benches=(-p ruststream-kinesis-bench --bench consume --bench reply --bench batch --bench fan_out)
     cargo bench "${benches[@]}" --no-run
     status=0
     cargo bench "${benches[@]}" --no-fail-fast \
