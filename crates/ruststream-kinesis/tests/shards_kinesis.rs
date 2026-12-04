@@ -11,13 +11,16 @@
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_kinesis::client::Waiters;
 use aws_sdk_kinesis::primitives::Blob;
-use aws_sdk_kinesis::types::Shard;
+use aws_sdk_kinesis::types::{PutRecordsRequestEntry, Shard};
 use futures::StreamExt;
+use futures::future::BoxFuture;
+use tokio::sync::Notify;
 
 use ruststream::{
     Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher, Settle,
@@ -25,7 +28,8 @@ use ruststream::{
 };
 use ruststream_kinesis::{
     ConnectedKinesisBroker, KinesisBroker, KinesisPosition, KinesisPublisher, KinesisStream,
-    LeaseKey, LeaseStore, MemoryLeaseStore, PARTITION_KEY_HEADER, SHARD_END, SHARD_HEADER,
+    LeaseError, LeaseKey, LeaseState, LeaseStore, MemoryLeaseStore, PARTITION_KEY_HEADER,
+    SHARD_END, SHARD_HEADER,
 };
 
 use crate::live;
@@ -722,6 +726,179 @@ async fn a_child_shard_started_mid_run_reads_what_landed_before_its_reader() {
         seen,
         HashSet::from(["after-0".to_owned(), "after-1".to_owned()]),
         "both children must deliver what landed on them",
+    );
+
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// Records waiting behind a stalled consumer: more than the subscription holds between its
+/// readers and its consumer, so the shard's reader is left waiting for room.
+const BACKLOG: usize = 100;
+/// Longer than the reader's renewal cadence, so a reader that renews while it waits is seen to.
+const RENEWAL: Duration = Duration::from_secs(8);
+
+/// The shared lease store an instance sees, with a switch that makes it answer the next renewal
+/// as fenced, the answer an instance gets once another took its shard. Every renewal is reported,
+/// so the test sees when the reader renewed, not only that it eventually did.
+#[derive(Default)]
+struct Fenceable {
+    leases: MemoryLeaseStore,
+    fenced: AtomicBool,
+    renewed: Notify,
+    refused: Notify,
+}
+
+impl LeaseStore for Fenceable {
+    fn acquire<'a>(
+        &'a self,
+        key: &'a LeaseKey,
+        owner: &'a str,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+        self.leases.acquire(key, owner, ttl)
+    }
+
+    fn renew<'a>(
+        &'a self,
+        key: &'a LeaseKey,
+        owner: &'a str,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+        Box::pin(async move {
+            if self.fenced.load(Ordering::Acquire) {
+                self.refused.notify_one();
+                return Ok(false);
+            }
+            let held = self.leases.renew(key, owner, ttl).await?;
+            self.renewed.notify_one();
+            Ok(held)
+        })
+    }
+
+    fn checkpoint<'a>(
+        &'a self,
+        key: &'a LeaseKey,
+        owner: &'a str,
+        sequence: &'a str,
+    ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+        self.leases.checkpoint(key, owner, sequence)
+    }
+
+    fn record_opened_at<'a>(
+        &'a self,
+        key: &'a LeaseKey,
+        owner: &'a str,
+        sequence: &'a str,
+    ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+        self.leases.record_opened_at(key, owner, sequence)
+    }
+
+    fn read<'a>(&'a self, key: &'a LeaseKey) -> BoxFuture<'a, Result<LeaseState, LeaseError>> {
+        self.leases.read(key)
+    }
+
+    fn release<'a>(
+        &'a self,
+        key: &'a LeaseKey,
+        owner: &'a str,
+    ) -> BoxFuture<'a, Result<(), LeaseError>> {
+        self.leases.release(key, owner)
+    }
+}
+
+/// A handler slower than the lease does not cost the instance its shard, and an instance that
+/// loses the shard anyway stops at once. The reader keeps renewing while the consumer has no room
+/// for its next record; without that, the lease lapses under a stalled handler and a second
+/// instance reads the same shard beside the first. Once the store answers that the shard is
+/// another's, what the reader had queued is not delivered, and a record still being handled is
+/// not checkpointed: the new owner reads from the last checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_consumer_keeps_its_lease_and_a_lost_lease_stops_the_shard() {
+    let Some(endpoint) = test_endpoint() else {
+        return;
+    };
+    let client = observer(&endpoint).await;
+    let stream_name = unique("stalled");
+    client
+        .create_stream()
+        .stream_name(&stream_name)
+        .shard_count(1)
+        .send()
+        .await
+        .expect("the stack creates the stream");
+    client
+        .wait_until_stream_exists()
+        .stream_name(&stream_name)
+        .wait(Duration::from_mins(1))
+        .await
+        .expect("the stream becomes usable");
+    // Written before the subscription opens, so the reader's first read returns the whole backlog
+    // and it waits for room inside that one read.
+    let entries = (0..BACKLOG)
+        .map(|index| {
+            PutRecordsRequestEntry::builder()
+                .partition_key("key")
+                .data(Blob::new(format!("record-{index}")))
+                .build()
+                .expect("the entry is complete")
+        })
+        .collect::<Vec<_>>();
+    let written = client
+        .put_records()
+        .stream_name(&stream_name)
+        .set_records(Some(entries))
+        .send()
+        .await
+        .expect("the stack stores the records");
+    assert_eq!(
+        written.failed_record_count(),
+        Some(0),
+        "every record is stored"
+    );
+    let shard = written.records()[0]
+        .shard_id()
+        .expect("a stored record names its shard")
+        .to_owned();
+
+    let leases = Arc::new(Fenceable::default());
+    let connected = broker(&endpoint)
+        .lease_store(Arc::clone(&leases) as Arc<dyn LeaseStore>)
+        .connect()
+        .await
+        .expect("broker connects");
+    let mut subscriber = StartAt::new(source(&stream_name), KinesisPosition::horizon())
+        .subscribe(&connected)
+        .await
+        .expect("subscription opens");
+    let mut stream = pin!(subscriber.stream());
+    let first = tokio::time::timeout(RECV_TIMEOUT, stream.next())
+        .await
+        .expect("the shard delivers")
+        .expect("stream is open")
+        .expect("delivery is ok");
+
+    // The consumer stalls on its first record, and the reader has nowhere to put the rest.
+    tokio::time::timeout(RENEWAL, leases.renewed.notified())
+        .await
+        .expect("the reader renews its lease while it waits for room");
+
+    leases.fenced.store(true, Ordering::Release);
+    tokio::time::timeout(RENEWAL, leases.refused.notified())
+        .await
+        .expect("the reader learns that the shard is another's while it waits for room");
+    first.ack().await.expect("ack succeeds");
+    assert_eq!(
+        leases
+            .read(&LeaseKey::new(stream_name.as_str(), shard.as_str()))
+            .await
+            .expect("read")
+            .checkpoint,
+        None,
+        "a record handled after the shard was lost is not checkpointed",
+    );
+    assert!(
+        tokio::time::timeout(QUIET, stream.next()).await.is_err(),
+        "what the reader queued before it lost the shard is not delivered",
     );
 
     connected.shutdown().await.expect("shutdown succeeds");

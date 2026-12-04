@@ -16,6 +16,7 @@ mod lease;
 mod message;
 pub mod prelude;
 mod publisher;
+mod renewal;
 mod stream;
 mod subscriber;
 mod track;
