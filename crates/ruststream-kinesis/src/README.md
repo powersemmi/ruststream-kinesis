@@ -74,6 +74,8 @@ item's own documentation keeps the detail.
 - [Subscriptions][c-subscriptions]: a bare stream name reads every shard of the stream.
 - [KinesisStream][c-kinesis-stream]: [`KinesisStream`], one stream with every setting of its
   subscription.
+- [KinesisFanOut][c-kinesis-fan-out]: [`KinesisFanOut`], a registered enhanced fan-out consumer
+  that the service pushes records to.
 - [poll_interval][c-poll-interval]: [`KinesisStream::poll_interval`], the pause between reads of
   an idle shard.
 - [create_if_missing][c-create-if-missing]: [`KinesisStream::create_if_missing`], a stream created
@@ -169,6 +171,7 @@ mode `TestApp::start` connects the broker through. The codecs are the core's: a 
 [c-errors]: https://powersemmi.github.io/ruststream-kinesis/latest/components/broker/errors/
 [c-subscriptions]: https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/
 [c-kinesis-stream]: https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/kinesis-stream/
+[c-kinesis-fan-out]: https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/kinesis-fan-out/
 [c-poll-interval]: https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/poll-interval/
 [c-create-if-missing]: https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/create-if-missing/
 [c-subscriber-ext]: https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/subscriber-ext/

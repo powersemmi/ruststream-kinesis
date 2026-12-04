@@ -1,5 +1,5 @@
 ---
-sidebar_position: 4
+sidebar_position: 5
 title: KinesisSubscriberExt
 description: "KinesisSubscriberExt puts poll_interval and create_if_missing on the mount chain, after batch(n) and before start_at(..)."
 ---

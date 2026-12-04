@@ -1,5 +1,5 @@
 ---
-sidebar_position: 2
+sidebar_position: 3
 title: poll_interval
 description: "poll_interval sets the pause between reads of an idle shard, one second by default; the service allows five reads a second per shard."
 ---
