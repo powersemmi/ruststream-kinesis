@@ -92,7 +92,8 @@ use aws_sdk_kinesis::operation::get_records::GetRecordsError;
 use aws_sdk_kinesis::operation::subscribe_to_shard::SubscribeToShardOutput;
 use aws_sdk_kinesis::primitives::Blob;
 use aws_sdk_kinesis::types::{
-    ConsumerStatus, ShardIteratorType, StartingPosition, SubscribeToShardEventStream,
+    ConsumerStatus, PutRecordsRequestEntry, ShardIteratorType, StartingPosition,
+    SubscribeToShardEventStream,
 };
 use futures::StreamExt as _;
 use ruststream::runtime::RunningApp;
@@ -137,6 +138,11 @@ const CONSUMER: &str = "bench";
 /// How long the hand-written fan-out loop waits before it resubscribes after the service ends a
 /// subscription: the stack allows a new one within five seconds of the last.
 const RESUBSCRIBE_AFTER: Duration = Duration::from_secs(5);
+
+/// Records one `PutRecords` call of the fan-out fill carries: the service's limit.
+const FILL_BATCH: usize = 500;
+/// The fan-out scenario's fixed message count.
+const FAN_OUT_MESSAGES: usize = 50_000;
 
 /// The region both clients are built for. The emulator answers for any of them; naming one keeps
 /// the two halves on the same endpoint resolution.
@@ -819,12 +825,20 @@ impl Scenario {
         }
     }
 
-    /// The ceiling on a calibrated count. A fan-out run fills the stream before it reads, so the
-    /// whole run sits in the emulator at once.
-    fn max_messages(self) -> usize {
+    /// A count fixed for the scenario, in place of the calibrated one.
+    ///
+    /// A fan-out run fills the stream before it reads, and the emulator takes a fill at a few
+    /// thousand records a second while it hands a backlog back a thousand times faster. A count
+    /// calibrated from the read rate would ask for a fill of minutes, so the count is fixed and
+    /// the run reads the backlog for a fraction of a second. `RUSTSTREAM_BENCH_FAN_OUT_MESSAGES`
+    /// overrides it.
+    fn fixed_messages(self) -> Option<usize> {
         match self {
-            Self::FanOut => 200_000,
-            Self::InProcess | Self::Dynamo => MAX_MESSAGES,
+            Self::FanOut => Some(number(
+                "RUSTSTREAM_BENCH_FAN_OUT_MESSAGES",
+                FAN_OUT_MESSAGES,
+            )),
+            Self::InProcess | Self::Dynamo => None,
         }
     }
 
@@ -1139,14 +1153,68 @@ async fn framework(config: &SdkConfig, scenario: Scenario, messages: usize) -> S
 /// The feeder is the raw client's `PutRecord` on all three halves, so what differs between them
 /// is only the reader. It is not paced by the consumer: nothing reads yet.
 async fn fill(stack: &Stack, messages: usize) -> Fed {
-    feed(
-        Ingress::Raw(stack.kinesis.clone()),
-        stack.names.stream.clone(),
-        messages,
-        Run::new(messages),
-        false,
-    )
-    .await
+    let started = Instant::now();
+    let body = Arc::new(json_body(BODY_BYTES));
+    let claimed = Arc::new(AtomicUsize::new(0));
+    let retried = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::with_capacity(FEED_TASKS);
+    for _ in 0..FEED_TASKS {
+        let client = stack.kinesis.clone();
+        let stream = stack.names.stream.clone();
+        let body = Arc::clone(&body);
+        let claimed = Arc::clone(&claimed);
+        let retried = Arc::clone(&retried);
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let first = claimed.fetch_add(FILL_BATCH, Ordering::Relaxed);
+                if first >= messages {
+                    break;
+                }
+                let count = FILL_BATCH.min(messages - first);
+                let mut pending: Vec<PutRecordsRequestEntry> = (0..count)
+                    .map(|_| {
+                        PutRecordsRequestEntry::builder()
+                            .partition_key(PARTITION_KEY)
+                            .data(Blob::new(body.to_vec()))
+                            .build()
+                            .expect("the entry is complete")
+                    })
+                    .collect();
+                let mut attempts = 0;
+                while !pending.is_empty() {
+                    let output = client
+                        .put_records()
+                        .stream_name(&stream)
+                        .set_records(Some(pending.clone()))
+                        .send()
+                        .await
+                        .expect("the stack takes a batch");
+                    if output.failed_record_count().unwrap_or(0) == 0 {
+                        break;
+                    }
+                    // A shard asking for a slower cadence refuses part of a batch: the refused
+                    // entries are sent again, the accepted ones are not.
+                    pending = pending
+                        .into_iter()
+                        .zip(output.records())
+                        .filter(|(_, result)| result.error_code().is_some())
+                        .map(|(entry, _)| entry)
+                        .collect();
+                    attempts += 1;
+                    retried.fetch_add(1, Ordering::Relaxed);
+                    assert!(attempts < PUT_ATTEMPTS, "the stack refuses a batch");
+                    sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("a filling task ends");
+    }
+    Fed {
+        took: started.elapsed(),
+        throttled: retried.load(Ordering::Relaxed),
+    }
 }
 
 /// What the hand-written loop does to open a subscription: register the consumer once, wait for
@@ -1381,11 +1449,14 @@ async fn measure(
     trip: Duration,
 ) -> Measured {
     // The probe is the warm-up as well: its result is thrown away, and the rate it measured sets
-    // a count that makes every run below last at least `seconds`.
+    // a count that makes every run below last at least `seconds`. A scenario with a fixed count
+    // still warms up on the probe and keeps its count.
     let probe_messages = scenario.probe_messages();
     let probe = raw(config, scenario, probe_messages).await;
-    let messages = ((probe.rate(probe_messages) * seconds * MARGIN) as usize)
-        .clamp(probe_messages, scenario.max_messages());
+    let messages = scenario.fixed_messages().unwrap_or_else(|| {
+        ((probe.rate(probe_messages) * seconds * MARGIN) as usize)
+            .clamp(probe_messages, MAX_MESSAGES)
+    });
     println!(
         "{}: {messages} messages per run\n{}",
         scenario.name(),
