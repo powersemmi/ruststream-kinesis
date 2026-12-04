@@ -31,6 +31,7 @@ use crate::claim::StreamClaim;
 use crate::cursor::{Lineage, Reading, ShardStart, StreamStart, iterator_at, reopen_at, rewind_to};
 use crate::envelope::{Envelope, Rsk};
 use crate::error::{KinesisError, sdk_err};
+use crate::fan_out::reader::{self as fan_out, FanOutReader};
 #[cfg(feature = "testing")]
 use crate::in_process::{LogDeliveries, LogSeeker};
 use crate::lease::{LeaseError, LeaseKey, LeaseStore, SHARD_END};
@@ -43,8 +44,8 @@ use crate::track::Watermark;
 /// How often the coordinator re-lists shards (splits and merges change the set over time).
 const SHARD_SYNC: Duration = Duration::from_secs(10);
 /// How long a lease is valid without renewal, and the renewal cadence derived from it.
-const LEASE_TTL: Duration = Duration::from_secs(10);
-const RENEW_EVERY: Duration = Duration::from_secs(3);
+pub(crate) const LEASE_TTL: Duration = Duration::from_secs(10);
+pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(3);
 /// How many deliveries may sit between the readers and the consumer.
 const CHANNEL_CAPACITY: usize = 64;
 /// Records one `GetRecords` call asks for while the subscription delivers single messages. A
@@ -89,7 +90,7 @@ pub(crate) struct SeekState {
 pub(crate) type SeekBus = Arc<SeekState>;
 
 impl SeekState {
-    fn new(core: Arc<Core>) -> Self {
+    pub(crate) fn new(core: Arc<Core>) -> Self {
         Self {
             core,
             shards: Mutex::default(),
@@ -101,7 +102,7 @@ impl SeekState {
         self.lock_shards().insert(shard, handle);
     }
 
-    fn deregister(&self, shard: &str) {
+    pub(crate) fn deregister(&self, shard: &str) {
         self.lock_shards().remove(shard);
     }
 
@@ -130,18 +131,22 @@ impl SeekState {
 /// shard's gate, and items stamped under an older generation are discarded on the way out.
 pub(crate) struct Stamped {
     stamp: Option<(u64, Arc<AtomicU64>)>,
-    item: Result<Received, KinesisError>,
+    pub(crate) item: Result<Received, KinesisError>,
 }
 
 impl Stamped {
-    fn live(epoch: u64, gate: &Arc<AtomicU64>, item: Result<Received, KinesisError>) -> Self {
+    pub(crate) fn live(
+        epoch: u64,
+        gate: &Arc<AtomicU64>,
+        item: Result<Received, KinesisError>,
+    ) -> Self {
         Self {
             stamp: Some((epoch, Arc::clone(gate))),
             item,
         }
     }
 
-    fn unstamped(item: Result<Received, KinesisError>) -> Self {
+    pub(crate) fn unstamped(item: Result<Received, KinesisError>) -> Self {
         Self { stamp: None, item }
     }
 
@@ -244,6 +249,17 @@ impl<Env: Envelope> KinesisSubscriber<Env> {
         claim: StreamClaim,
         envelope: Env,
     ) -> Self {
+        Self::open_with(core, descriptor, claim, envelope, ShardReader::Poll).await
+    }
+
+    /// Opens the subscription with `reader` reading each shard it takes.
+    pub(crate) async fn open_with(
+        core: &Arc<Core>,
+        descriptor: KinesisStream,
+        claim: StreamClaim,
+        envelope: Env,
+        reader: ShardReader,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let stream = descriptor.stream().to_owned();
         let bus: SeekBus = Arc::new(SeekState::new(Arc::clone(core)));
@@ -261,6 +277,7 @@ impl<Env: Envelope> KinesisSubscriber<Env> {
                 out: tx,
                 bus: Arc::clone(&bus),
                 limit: Arc::clone(&limit),
+                reader,
             }),
             reading,
         );
@@ -665,17 +682,26 @@ fn is_closed(shard: &Shard) -> bool {
 
 /// What one subscription's coordinator and every reader it spawns work from: one allocation per
 /// subscription, one reference-count bump per reader.
-struct Subscription {
+pub(crate) struct Subscription {
     /// The runtime the broker connected on, where the coordinator starts every reader.
-    runtime: Handle,
-    client: aws_sdk_kinesis::Client,
-    store: Arc<dyn LeaseStore>,
+    pub(crate) runtime: Handle,
+    pub(crate) client: aws_sdk_kinesis::Client,
+    pub(crate) store: Arc<dyn LeaseStore>,
     /// This instance's lease-owner id, shared with every record a reader forwards.
-    owner: Arc<str>,
-    descriptor: KinesisStream,
-    out: mpsc::Sender<Stamped>,
-    bus: SeekBus,
-    limit: Arc<AtomicI32>,
+    pub(crate) owner: Arc<str>,
+    pub(crate) descriptor: KinesisStream,
+    pub(crate) out: mpsc::Sender<Stamped>,
+    pub(crate) bus: SeekBus,
+    pub(crate) limit: Arc<AtomicI32>,
+    pub(crate) reader: ShardReader,
+}
+
+/// How each shard of a subscription is read: the two subscription forms differ only here.
+pub(crate) enum ShardReader {
+    /// `GetRecords` in a loop, for [`KinesisStream`].
+    Poll,
+    /// One `SubscribeToShard` stream at a time, for [`KinesisFanOut`](crate::KinesisFanOut).
+    FanOut(FanOutReader),
 }
 
 /// Runs one subscription's shard discovery for as long as the subscription is open.
@@ -686,7 +712,6 @@ struct Subscription {
 /// after that answer, since nothing reads the stream before `subscribe` returns.
 async fn coordinate(subscription: Arc<Subscription>, reading: oneshot::Sender<()>) {
     let Subscription {
-        runtime,
         client,
         store,
         owner,
@@ -748,18 +773,16 @@ async fn coordinate(subscription: Arc<Subscription>, reading: oneshot::Sender<()
                                 started
                             });
                             let rewind = rewinds.remove(&id);
-                            readers.insert(
-                                id,
-                                runtime.spawn(read_shard(
-                                    Arc::clone(&subscription),
-                                    Arc::new(key),
-                                    handle.gate,
-                                    seek_rx,
-                                    lineage,
-                                    rewind,
-                                    started,
-                                )),
+                            let reader = spawn_reader(
+                                &subscription,
+                                key,
+                                handle.gate,
+                                seek_rx,
+                                lineage,
+                                rewind,
+                                started,
                             );
+                            readers.insert(id, reader);
                         }
                         Ok(false) => {} // another instance owns it
                         Err(err) => {
@@ -789,6 +812,40 @@ async fn coordinate(subscription: Arc<Subscription>, reading: oneshot::Sender<()
         }
     }
     // Readers watch the same channel and stop on their own.
+}
+
+/// Starts the reader of one shard the subscription took, of the form the subscription reads with.
+fn spawn_reader(
+    subscription: &Arc<Subscription>,
+    key: LeaseKey,
+    gate: Arc<AtomicU64>,
+    seeks: mpsc::UnboundedReceiver<ShardSeek>,
+    lineage: Lineage,
+    rewind: Option<ShardStart>,
+    started: Option<oneshot::Sender<()>>,
+) -> JoinHandle<Option<ShardStart>> {
+    let (runtime, key) = (&subscription.runtime, Arc::new(key));
+    match &subscription.reader {
+        ShardReader::Poll => runtime.spawn(read_shard(
+            Arc::clone(subscription),
+            key,
+            gate,
+            seeks,
+            lineage,
+            rewind,
+            started,
+        )),
+        ShardReader::FanOut(fan) => runtime.spawn(fan_out::read_shard(
+            fan.clone(),
+            Arc::clone(subscription),
+            key,
+            gate,
+            seeks,
+            lineage,
+            rewind,
+            started,
+        )),
+    }
 }
 
 /// Drops the readers that stopped, keeping where each one that gave up had started reading.
@@ -864,7 +921,7 @@ async fn parents(
 }
 
 /// The crate's error for a lease store failure on `key`, naming the stream and the shard.
-fn lease_error(key: &LeaseKey, source: LeaseError) -> KinesisError {
+pub(crate) fn lease_error(key: &LeaseKey, source: LeaseError) -> KinesisError {
     KinesisError::Lease {
         stream: key.stream().to_owned(),
         shard: key.shard().to_owned(),

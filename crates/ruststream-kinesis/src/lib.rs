@@ -10,6 +10,7 @@ mod cursor;
 mod dynamo;
 pub mod envelope;
 mod error;
+mod fan_out;
 #[cfg(feature = "testing")]
 mod in_process;
 mod lease;
@@ -31,8 +32,8 @@ pub mod sealed {
     /// descriptor, alone or wrapped in a start position.
     #[diagnostic::on_unimplemented(
         message = "`{Self}` does not read in a Kinesis envelope",
-        note = "`.envelope(..)` follows a handler whose source is a `KinesisStream`, with or \
-                without a `start_at(..)`"
+        note = "`.envelope(..)` follows a handler whose source is a `KinesisStream` or a \
+                `KinesisFanOut`, with or without a `start_at(..)`"
     )]
     pub trait EnvelopedSource: Sized {
         /// The source reading in `Named`; a definition clones it for each mount.
@@ -65,6 +66,7 @@ pub use context::{KinesisBatchContext, KinesisContext, Position, SeekHandle};
 pub use dynamo::DynamoLeaseStore;
 pub use envelope::{Envelope, Framed, NoOp, Rsk};
 pub use error::KinesisError;
+pub use fan_out::{ConsumerName, KinesisFanOut};
 pub use lease::{LeaseError, LeaseKey, LeaseState, LeaseStore, MemoryLeaseStore, SHARD_END};
 pub use message::{
     KinesisMessage, KinesisPosition, PARTITION_KEY_HEADER, SEQUENCE_HEADER, SHARD_HEADER,
