@@ -3,8 +3,9 @@
 //! The substantial work of this crate: a coordinator task lists the stream's shards, gates
 //! children on their parents being fully consumed, takes leases through the store, and runs
 //! one reader task per owned shard; readers poll `GetRecords`, feed the shared delivery
-//! channel, renew their lease (stopping immediately when fenced), and close their shard at
-//! `SHARD_END` once every delivery has settled.
+//! channel, renew their lease between reads and while they wait for room (stopping immediately
+//! when fenced, with what they queued dropped), and close their shard at `SHARD_END` once every
+//! delivery has settled.
 
 use std::collections::HashMap;
 use std::mem;
@@ -38,14 +39,12 @@ use crate::lease::{LeaseError, LeaseKey, LeaseStore, SHARD_END};
 use crate::message::{
     KPL_MAGIC, KinesisMessage, KinesisPosition, Opened, Received, SettleVia, Settlement,
 };
+use crate::renewal::{Halt, LEASE_TTL, LeaseKeeper};
 use crate::stream::KinesisStream;
 use crate::track::Watermark;
 
 /// How often the coordinator re-lists shards (splits and merges change the set over time).
 const SHARD_SYNC: Duration = Duration::from_secs(10);
-/// How long a lease is valid without renewal, and the renewal cadence derived from it.
-pub(crate) const LEASE_TTL: Duration = Duration::from_secs(10);
-pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(3);
 /// How many deliveries may sit between the readers and the consumer.
 const CHANNEL_CAPACITY: usize = 64;
 /// Records one `GetRecords` call asks for while the subscription delivers single messages. A
@@ -1084,7 +1083,9 @@ async fn read_shard(
             return reading.rewind;
         }
     };
-    let mut last_renew = tokio::time::Instant::now();
+    // Renewed between reads and while the reader waits, so a consumer slower than the lease does
+    // not hand the shard to another instance while this one still holds its records.
+    let mut keeper = LeaseKeeper::new(store.as_ref(), &lease, owner, &gate);
     let mut failures: u32 = 0;
 
     loop {
@@ -1107,13 +1108,10 @@ async fn read_shard(
             )
             .await;
         }
-        if last_renew.elapsed() >= RENEW_EVERY {
-            match store.renew(&lease, owner, LEASE_TTL).await {
-                Ok(true) => last_renew = tokio::time::Instant::now(),
-                // Fenced: stop immediately, without checkpointing - the new owner replays
-                // from the last checkpoint, which at-least-once permits.
-                Ok(false) | Err(_) => return reading.rewind,
-            }
+        // Fenced: stop immediately, without checkpointing - the new owner replays from the last
+        // checkpoint, which at-least-once permits.
+        if keeper.renew_if_due().await.is_err() {
+            return reading.rewind;
         }
 
         // Stamped before the read: a seek that lands while the batch is in flight bumps the
@@ -1152,20 +1150,18 @@ async fn read_shard(
                     }
                     let data = record.data.as_ref();
                     if data.len() > 4 && data[0..4] == KPL_MAGIC {
-                        if out
-                            .send(Stamped::live(
-                                epoch,
-                                &gate,
-                                Err(KinesisError::AggregatedRecord {
-                                    shard: shard.to_string(),
-                                }),
-                            ))
-                            .await
-                            .is_err()
-                        {
-                            return None;
+                        let aggregated = Stamped::live(
+                            epoch,
+                            &gate,
+                            Err(KinesisError::AggregatedRecord {
+                                shard: shard.to_string(),
+                            }),
+                        );
+                        match keeper.send(out, aggregated).await {
+                            Ok(()) => continue,
+                            Err(Halt::Closed) => return None,
+                            Err(Halt::Lost) => return reading.rewind,
                         }
-                        continue;
                     }
                     let settlement = SettleVia::Checkpoint(Settlement {
                         tracker: Arc::clone(&tracker),
@@ -1185,13 +1181,16 @@ async fn read_shard(
                         seeker: seeker.clone(),
                         settlement,
                     };
-                    if out
-                        .send(Stamped::live(epoch, &gate, Ok(message)))
+                    match keeper
+                        .send(out, Stamped::live(epoch, &gate, Ok(message)))
                         .await
-                        .is_err()
                     {
-                        let _ = store.release(&lease, owner).await;
-                        return None;
+                        Ok(()) => {}
+                        Err(Halt::Closed) => {
+                            let _ = store.release(&lease, owner).await;
+                            return None;
+                        }
+                        Err(Halt::Lost) => return reading.rewind,
                     }
                 }
 
@@ -1199,6 +1198,9 @@ async fn read_shard(
                     // SHARD_END. Wait for every delivery to settle, then mark the shard
                     // finished so the coordinator may start its children.
                     while !tracker.drained() && !out.is_closed() {
+                        if keeper.renew_if_due().await.is_err() {
+                            return reading.rewind;
+                        }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     if tracker.drained() {
@@ -1249,17 +1251,17 @@ async fn read_shard(
                     tokio::time::sleep(descriptor.poll_value()).await;
                     continue;
                 }
-                if !expired
-                    && out
-                        .send(Stamped::unstamped(Err(KinesisError::Read {
-                            stream: stream.to_owned(),
-                            shard: shard.to_string(),
-                            source: sdk_err(&err),
-                        })))
-                        .await
-                        .is_err()
-                {
-                    return None;
+                if !expired {
+                    let failed = Stamped::unstamped(Err(KinesisError::Read {
+                        stream: stream.to_owned(),
+                        shard: shard.to_string(),
+                        source: sdk_err(&err),
+                    }));
+                    match keeper.send(out, failed).await {
+                        Ok(()) => {}
+                        Err(Halt::Closed) => return None,
+                        Err(Halt::Lost) => return reading.rewind,
+                    }
                 }
                 if fatal {
                     let _ = store.release(&lease, owner).await;

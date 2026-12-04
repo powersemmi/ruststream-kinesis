@@ -29,9 +29,8 @@ use crate::cursor::{Lineage, Reading, ShardStart, StreamStart, reopen_at, rewind
 use crate::error::{KinesisError, sdk_err};
 use crate::lease::{LeaseKey, SHARD_END};
 use crate::message::{KPL_MAGIC, Received, SettleVia, Settlement};
-use crate::subscriber::{
-    KinesisSeeker, LEASE_TTL, RENEW_EVERY, SeekBus, ShardSeek, Stamped, Subscription, lease_error,
-};
+use crate::renewal::{Halt, LeaseKeeper, Lost};
+use crate::subscriber::{KinesisSeeker, SeekBus, ShardSeek, Stamped, Subscription, lease_error};
 use crate::track::Watermark;
 
 /// How long the service wants between two subscriptions of one consumer to one shard.
@@ -42,6 +41,8 @@ const LIMIT_PAUSE: Duration = Duration::from_secs(1);
 const FAILURE_PAUSE: Duration = Duration::from_secs(1);
 /// Failed subscriptions in a row after which the reader hands the shard back.
 const MAX_FAILURES: u32 = 10;
+/// How often a waiting reader asks its lease keeper whether the lease is due for renewal.
+const RENEW_CHECK: Duration = Duration::from_secs(1);
 /// How often a reader at the end of a closed shard looks whether its records have settled.
 const DRAIN_CHECK: Duration = Duration::from_millis(100);
 /// The continuation a subscription that opened at the tip and saw no record may report: it names
@@ -119,7 +120,13 @@ pub(crate) async fn read_shard(
             rewind,
             unrecorded: false,
         },
-        renew_at: Instant::now() + RENEW_EVERY,
+        keeper: LeaseKeeper::new(
+            subscription.store.as_ref(),
+            &lease,
+            &subscription.owner,
+            &gate,
+        ),
+        renew_at: Instant::now() + RENEW_CHECK,
         subscribed_at: None,
         failures: 0,
     };
@@ -158,7 +165,9 @@ struct ShardRead<'a> {
     seeker: KinesisSeeker,
     tracker: Arc<Watermark>,
     reading: Reading,
-    /// When the lease is renewed next.
+    /// Renews the lease on its cadence, waits for room in the channel included.
+    keeper: LeaseKeeper<'a>,
+    /// When a reader waiting on something else asks the keeper next.
     renew_at: Instant,
     /// When the last subscription opened, which the next one waits five seconds after.
     subscribed_at: Option<Instant>,
@@ -473,23 +482,14 @@ impl ShardRead<'_> {
 
     /// Puts one item into the delivery channel, renewing the lease while the channel is full.
     async fn send(&mut self, item: Stamped) -> Result<(), Stop> {
-        loop {
-            let renew_at = self.renew_at;
-            // `reserve` is cancel-safe where `send` is not: a cancelled send would lose the item.
-            let reserved = tokio::select! {
-                biased;
-                permit = self.subscription.out.reserve() => Some(permit),
-                () = sleep_until(renew_at) => None,
-            };
-            match reserved {
-                Some(Ok(permit)) => {
-                    permit.send(item);
-                    return Ok(());
-                }
-                Some(Err(_)) => return Err(Stop::Closed),
-                None => self.renew().await?,
-            }
-        }
+        let out = &self.subscription.out;
+        self.keeper
+            .send(out, item)
+            .await
+            .map_err(|halt| match halt {
+                Halt::Closed => Stop::Closed,
+                Halt::Lost => Stop::Fenced,
+            })
     }
 
     /// Reports an error on the subscription's stream.
@@ -505,23 +505,15 @@ impl ShardRead<'_> {
         }
     }
 
-    /// Renews the lease: the one place this reader does, so a renewal shared with the polling
-    /// reader can take its place.
+    /// Renews the lease when it is due. A lost lease stops the reader without checkpointing: the
+    /// keeper has moved the shard's gate, and the new owner reads from the last checkpoint.
     async fn renew(&mut self) -> Result<(), Stop> {
-        match self
-            .subscription
-            .store
-            .renew(self.lease, &self.subscription.owner, LEASE_TTL)
+        self.keeper
+            .renew_if_due()
             .await
-        {
-            Ok(true) => {
-                self.renew_at = Instant::now() + RENEW_EVERY;
-                Ok(())
-            }
-            // Fenced, or the store cannot say: stop without checkpointing. The new owner reads
-            // the shard again from the last checkpoint, which at-least-once permits.
-            Ok(false) | Err(_) => Err(Stop::Fenced),
-        }
+            .map_err(|Lost| Stop::Fenced)?;
+        self.renew_at = Instant::now() + RENEW_CHECK;
+        Ok(())
     }
 
     /// Waits until `until`, renewing the lease on the way, unless the subscription is dropped.
@@ -626,6 +618,7 @@ mod tests {
     };
     use crate::lease::{LeaseError, LeaseState, LeaseStore, MemoryLeaseStore};
     use crate::message::KinesisMessage;
+    use crate::renewal::LEASE_TTL;
     use crate::stream::KinesisStream;
     use crate::subscriber::{SeekState, ShardReader};
 
