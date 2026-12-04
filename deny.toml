@@ -8,7 +8,11 @@ all-features = true
 [advisories]
 yanked = "deny"
 
-ignore = []
+ignore = [
+    # chrono is unmaintained. It comes only through aws-smithy-protocol-test, which the SDK's
+    # replay client brings into the test build of the fan-out reader; no shipped build carries it.
+    { id = "RUSTSEC-2026-0543", reason = "chrono comes only through the SDK's replay client, a dev-dependency" },
+]
 
 [licenses]
 # Apache-2.0/MIT-compatible permissive licenses only.
@@ -29,6 +33,9 @@ allow = [
     # assert_no_alloc, the failing allocator of the core's no-heap test leg, reached through the
     # framework's `testing` feature; permissive.
     "BSD-1-Clause",
+    # foldhash, behind serde_json's ordered map, which the SDK's replay client turns on in the
+    # test build: OSI-approved and permissive.
+    "Zlib",
 ]
 
 [bans]
