@@ -19,7 +19,7 @@ The subscription's name is the stream, and the [AsyncAPI document](../asyncapi/c
 
 ## Example
 
-The stream `invoices` is read by two applications, each as a consumer of its own.
+The stream `orders` is read by two applications, each as a consumer of its own.
 `bill` reads as `billing` from the tip, and `audit` reads as `audit` from the oldest record the stream holds.
 
 <Tabs groupId="api">
