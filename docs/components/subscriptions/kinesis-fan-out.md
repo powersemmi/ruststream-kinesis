@@ -19,8 +19,9 @@ The subscription's name is the stream, and the [AsyncAPI document](../asyncapi/c
 
 ## Example
 
-The stream `orders` is read by two applications, each as a consumer of its own.
-`bill` reads as `billing` from the tip, and `audit` reads as `audit` from the oldest record the stream holds.
+The stream `orders` is read by two consumers of one service.
+`bill` reads as `billing` from the tip, and `audit_order` reads as `audit` from the oldest record the stream holds, in raw records.
+A broker reads a stream once, so each consumer has a broker of its own.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">
