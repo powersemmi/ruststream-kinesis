@@ -58,3 +58,7 @@ harness = false
 [[bench]]
 name = "batch"
 harness = false
+
+[[bench]]
+name = "fan_out"
+harness = false

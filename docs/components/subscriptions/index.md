@@ -15,6 +15,7 @@ A stream is named by its name, which the service limits to 128 characters of let
 The subscription finds the stream's [shards](./shards.md), takes a [lease](../leases/index.md) on each one and reads each leased shard with its own reader.
 A shard resumes from its stored checkpoint, and a shard without one opens at the tip; [`start_at`](../positions/start-at.md) names another position.
 The subscription is open once every shard it took has a reader and a starting cursor, so a record published after startup reaches it.
+[`KinesisFanOut`](./kinesis-fan-out.md) reads the same stream as a registered enhanced fan-out consumer, with the service pushing records and read throughput of its own.
 A stream the service does not have stops the service at startup, unless the descriptor [creates it](./create-if-missing.md).
 Delivery is at-least-once, and an acknowledgement moves the shard's checkpoint, as [Checkpoint](../settlement/index.md) describes.
 The manual form passes the name to [`subscriber(name, body)`](api:ruststream::runtime::subscriber).

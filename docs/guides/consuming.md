@@ -91,6 +91,14 @@ Small batches mean small reads, and each read spends one of the shard's five cal
 `count` settles the whole batch with one outcome.
 A handler that returns `Vec<HandlerOutcome>` settles each record on its own, and each record then moves the checkpoint of its own shard ([Checkpoints and delivery guarantees](checkpoints.md)).
 
+## Reading as a fan-out consumer
+
+A stream read by several applications shares one read budget between all of them.
+[`KinesisFanOut::new("orders", ConsumerName::new("billing"))`](../components/subscriptions/kinesis-fan-out.md) reads it as a registered enhanced fan-out consumer instead.
+The consumer gets 2 MB a second per shard for itself, and the service pushes records as they arrive, so the handler sees them sooner than with a poll a second.
+It takes the place of `KinesisStream::new("orders")` in `#[subscriber]`, and the handler, its settlement and its checkpoints stay as they are.
+AWS bills the consumer per shard-hour and per GB until it is deregistered, so the page on [`KinesisFanOut`](../components/subscriptions/kinesis-fan-out.md) states the price, the registration and the permissions.
+
 ## The app
 
 <Tabs groupId="api">
@@ -111,7 +119,7 @@ A handler that returns `Vec<HandlerOutcome>` settles each record on its own, and
 A handler runs one delivery at a time by default.
 `workers(n)` in the attribute, or the `workers` step of the manual form, runs up to `n` side by side; [Shards, partition keys and ordering](ordering.md) shows how to keep the order of each key while doing so.
 
-The crate reads through the stream's shared throughput, with `GetRecords`.
+`KinesisStream` reads through the stream's shared throughput, with `GetRecords`.
 A record that the Kinesis Producer Library aggregated is not handed to a handler: the subscription reports it as [`KinesisError::AggregatedRecord`](../components/broker/errors.md) and reads on.
 
 The tests in the example file run the app in process.

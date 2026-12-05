@@ -64,6 +64,7 @@ pub use crate::broker::KinesisBroker;
 pub use crate::context::{KinesisBatchContext, KinesisContext, Position, SeekHandle};
 #[cfg(feature = "dynamodb-lease")]
 pub use crate::dynamo::DynamoLeaseStore;
+pub use crate::fan_out::{ConsumerName, KinesisFanOut};
 pub use crate::message::KinesisPosition;
 // The options type keeps its prefix: it is not a policy or a context key but the name a handler
 // body writes in its own bound (`Out<impl Publisher<Options = KinesisPublishOptions>, Marker>`),

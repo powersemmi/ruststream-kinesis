@@ -69,6 +69,14 @@ Kinesis 允许每个分片[每秒五次 `GetRecords` 调用和每秒 2 MB](https
 
 批大小是延迟与读取额度之间的取舍。批小，读取就小，而每次读取都要占用分片每秒五次调用中的一次。`count` 用一个结果结算整批。返回 `Vec<HandlerOutcome>` 的处理器逐条结算每条记录，每条记录各自推进自己分片的检查点（[检查点与投递保证](checkpoints.md)）。
 
+## 作为扇出消费者读取 {/* #reading-as-a-fan-out-consumer */}
+
+被多个应用读取的流，由它们共用同一份读取额度。
+[`KinesisFanOut::new("orders", ConsumerName::new("billing"))`](../components/subscriptions/kinesis-fan-out.md) 以已注册的增强型扇出消费者的身份读取这个流。
+该消费者独享每个分片每秒 2 MB，服务在记录到达时立即推送，处理器因此比每秒轮询一次更早看到记录。
+它在 `#[subscriber]` 中取代 `KinesisStream::new("orders")`，处理器、结算和检查点保持不变。
+AWS 按分片小时和投递的 GB 数对消费者计费，直到它被注销为止；价格、注册和权限见 [`KinesisFanOut`](../components/subscriptions/kinesis-fan-out.md) 一页。
+
 ## 应用 {/* #the-app */}
 
 <Tabs groupId="api">
@@ -88,6 +96,6 @@ Kinesis 允许每个分片[每秒五次 `GetRecords` 调用和每秒 2 MB](https
 
 处理器默认一次运行一次投递。属性中的 `workers(n)`，或手写形式中的 `workers` 步骤，最多并行运行 `n` 次投递；[分片、分区键与顺序](ordering.md)展示了如何在并行时保持每个键的顺序。
 
-本 crate 通过流的共享吞吐量、用 `GetRecords` 读取。由 Kinesis Producer Library 聚合的记录不会交给处理器：订阅把它报告为 [`KinesisError::AggregatedRecord`](../components/broker/errors.md)，然后继续读取。
+`KinesisStream` 通过流的共享吞吐量、用 `GetRecords` 读取。由 Kinesis Producer Library 聚合的记录不会交给处理器：订阅把它报告为 [`KinesisError::AggregatedRecord`](../components/broker/errors.md)，然后继续读取。
 
 示例文件中的测试在进程内运行应用。批测试在暂停的时钟上启动，所以未满的批所等待的 50 毫秒会瞬间过去。
