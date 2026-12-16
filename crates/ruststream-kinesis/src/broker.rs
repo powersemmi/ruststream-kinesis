@@ -548,13 +548,13 @@ ruststream::register_testable_broker!(KinesisBroker<Framed<MsgpackCodec>>);
 /// The typed witness that `connect` succeeded: holds the live SDK client directly.
 #[derive(Debug)]
 pub struct ConnectedKinesisBroker<Env = Rsk> {
-    link: Link,
+    pub(crate) link: Link,
     // Keeps the cell of publishers handed out before connect alive and filled.
     cell: CoreCell,
     /// The streams this broker has an open subscription to: it reads each of them once.
-    streams: Arc<ReadStreams>,
+    pub(crate) streams: Arc<ReadStreams>,
     /// The broker's envelope, for the descriptors and policies that name none.
-    envelope: Env,
+    pub(crate) envelope: Env,
 }
 
 impl<Env: Envelope> ConnectedKinesisBroker<Env> {
@@ -630,7 +630,11 @@ impl<Env: Envelope> ConnectedKinesisBroker<Env> {
     }
 
     /// Creates the stream when missing and waits until it is active.
-    async fn ensure_stream(core: &Core, stream: &str, shards: i32) -> Result<(), KinesisError> {
+    pub(crate) async fn ensure_stream(
+        core: &Core,
+        stream: &str,
+        shards: i32,
+    ) -> Result<(), KinesisError> {
         let exists = core
             .client
             .with(|client| client.describe_stream_summary().stream_name(stream))

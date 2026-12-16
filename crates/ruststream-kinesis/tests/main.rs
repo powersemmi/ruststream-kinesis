@@ -7,6 +7,7 @@ mod conformance_kinesis;
 // The round trips run every built-in envelope, `Framed` over JSON and CBOR included.
 #[cfg(all(feature = "json", feature = "cbor"))]
 mod envelope_kinesis;
+mod fan_out_kinesis;
 mod harness_kinesis;
 mod in_process_kinesis;
 mod integration_kinesis;

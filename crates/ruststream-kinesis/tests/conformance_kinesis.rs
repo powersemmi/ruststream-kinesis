@@ -28,8 +28,9 @@ use ruststream::conformance::{capabilities, lifecycle, retry, settlement};
 use ruststream::testing::Backlog;
 use ruststream::{IncomingMessage, Name, StartAt};
 use ruststream_kinesis::{
-    ConnectedKinesisBroker, KinesisBroker, KinesisMessage, KinesisPosition, KinesisPublish,
-    KinesisPublishOptions, KinesisStream, LeaseStore, MemoryLeaseStore,
+    ConnectedKinesisBroker, ConsumerName, KinesisBroker, KinesisFanOut, KinesisMessage,
+    KinesisPosition, KinesisPublish, KinesisPublishOptions, KinesisStream, LeaseStore,
+    MemoryLeaseStore,
 };
 
 use crate::live;
@@ -433,6 +434,87 @@ async fn kinesis_broker_resolves_publish_options() {
         KinesisPublish::default().partition_key(POLICY_KEY),
         partition_key_cases(),
         observed_key,
+    ))
+    .await;
+}
+
+// ---- the enhanced fan-out form: the same contract, read through `SubscribeToShard` ----
+
+/// The consumer every fan-out suite reads as. A consumer belongs to its stream, and every suite
+/// names a stream of its own.
+const CONSUMER: &str = "conformance";
+
+/// The fan-out descriptor, creating the stream the suite names and reading it from its oldest
+/// record.
+///
+/// The live legs are the suites whose steps leave room for a consumer's registration and for the
+/// local stack, which pushes a shard's new records every three seconds; the suites that give a
+/// delivery two seconds run in process.
+fn fan_out_from_horizon(name: &str) -> StartAt<KinesisFanOut, KinesisPosition> {
+    StartAt::new(
+        KinesisFanOut::new(name, ConsumerName::new(CONSUMER)).create_if_missing(1),
+        KinesisPosition::horizon(),
+    )
+}
+
+/// The fan-out descriptor with no start position: it resumes from its checkpoint.
+fn fan_out_at_checkpoint(name: &str) -> KinesisFanOut {
+    KinesisFanOut::new(name, ConsumerName::new(CONSUMER)).create_if_missing(1)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_fan_out_passes_lifecycle() {
+    harness::lifecycle(
+        in_process,
+        |name| KinesisFanOut::new(name, ConsumerName::new(CONSUMER)),
+        |connected| connected.publisher(),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_fan_out_reports_a_reachable_redelivery_address() {
+    retry::redelivery_address(
+        in_process,
+        |name| KinesisFanOut::new(name, ConsumerName::new(CONSUMER)),
+        |connected| connected.publisher(),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_fan_out_passes_seeking_suite() {
+    capabilities::seeking(
+        in_process,
+        |name| KinesisFanOut::new(name, ConsumerName::new(CONSUMER)),
+        |connected| connected.publisher(),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinesis_fan_out_settles_like_the_in_process_mode() {
+    let Some(endpoint) = test_endpoint() else {
+        return;
+    };
+    Box::pin(settlement::matches_in_process(
+        live_replicas(endpoint),
+        fan_out_at_checkpoint,
+        |connected| connected.publisher(),
+        Duration::ZERO,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinesis_fan_out_reports_a_reachable_redelivery_address() {
+    let Some(endpoint) = test_endpoint() else {
+        return;
+    };
+    Box::pin(retry::redelivery_address(
+        move || live_broker(&endpoint),
+        fan_out_from_horizon,
+        |connected| connected.publisher(),
     ))
     .await;
 }

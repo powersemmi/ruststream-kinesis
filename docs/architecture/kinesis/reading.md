@@ -61,11 +61,47 @@ waits a second and retries its iterator, which is still good. After eleven failu
 reader stops and releases its lease; the subscription takes the shard again when it next lists the
 shards, and the new reader starts where the old one did.
 
-The crate reads with the stream's shared throughput, the five reads a second every consumer of a
-shard shares. Enhanced fan-out, a dedicated 2 MB a second per consumer over `SubscribeToShard`, is
-another read model. A record that a producer aggregated with the Kinesis Producer Library is
+[`KinesisStream`](api:ruststream_kinesis::KinesisStream) reads with the stream's shared throughput,
+the five reads a second every consumer of a shard shares. A record that a producer aggregated with the Kinesis Producer Library is
 reported as [`KinesisError::AggregatedRecord`](api:ruststream_kinesis::KinesisError::AggregatedRecord)
 and is not handed to a handler.
+
+## The fan-out reader
+
+[`KinesisFanOut`](api:ruststream_kinesis::KinesisFanOut) reads a shard as a registered enhanced fan-out consumer, which has a dedicated 2 MB a second per shard.
+The service pushes records over one `SubscribeToShard` per shard instead of the reader asking for them.
+Shard discovery, leases, checkpoints and the order of a split's children are the ones above.
+
+A subscription ends after five minutes at most, and the reader opens the next one right after the last continuation sequence number it received.
+A transport error or an error event ends the subscription too, and the reader opens a new one the same way.
+
+```mermaid
+sequenceDiagram
+    participant R as Reader
+    participant K as Kinesis
+    R->>K: SubscribeToShard(consumer, position)
+    K-->>R: event: records, continuation sequence number
+    K-->>R: event: records, continuation sequence number
+    Note over K: five minutes pass, or an error
+    K-->>R: subscription ends
+    R->>R: wait out the five seconds
+    R->>K: SubscribeToShard(consumer, after the continuation)
+```
+
+The service refuses a second subscription of one consumer to one shard within five seconds of the last one, so the reader waits that time out before it subscribes again.
+A seek ends the subscription and opens a new one, so it can take up to five seconds to land.
+A `LimitExceeded` answer makes the reader wait a second.
+A stream or a consumer deleted while the reader runs is reported on the subscription, and the shard's lease is released.
+
+The next event is read only when every record of the previous one is in the bounded delivery channel, which holds 64.
+Unread bytes stay in the HTTP/2 stream window of 2 MiB, and the lease is renewed while the reader waits.
+Each fan-out subscription reads through an SDK client with a connection pool of its own.
+
+The last event of a closed shard carries its `ChildShards`.
+The reader waits for the records of that event to settle and checkpoints `SHARD_END`.
+The coordinator starts the children on its next listing, after their parents, as for a polling reader.
+
+The consumer is registered at startup, when the subscription opens, and is never deregistered.
 
 The model is Amazon Kinesis Data Streams' own
 ([`GetShardIterator`](https://docs.aws.amazon.com/kinesis/latest/APIReference/API_GetShardIterator.html),

@@ -75,6 +75,20 @@ pub enum KinesisError {
         source: EnvelopeError,
     },
 
+    /// The enhanced fan-out consumer of a stream could not be had: it could not be described or
+    /// registered, or it did not become active within a minute (a stream takes at most 20
+    /// consumers, and at most five of them registering at once).
+    #[error("kinesis consumer '{consumer}' of stream '{stream}': {source}")]
+    Consumer {
+        /// The stream the consumer reads.
+        stream: String,
+        /// The consumer's name.
+        consumer: String,
+        /// The service's answer, or what the wait last saw.
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
     /// The handle is used before `connect` filled the shared connection, or after `shutdown`.
     #[error("kinesis broker is not connected")]
     NotConnected,

@@ -52,6 +52,12 @@ const PUBLISH_CHANNEL_BINDING: &str = include_str!("snippets/asyncapi-publish-ch
 
 /// One mount, one document: the subscription describes its channel and the reply policy
 /// describes the records that leave through it.
+/// A snippet as a JSON value: the document's key order is the serializer's, and a test build can
+/// turn on the ordered map, so the comparison is of the content.
+fn snippet(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).expect("a snippet is a JSON document")
+}
+
 fn document() -> Spec {
     let app =
         RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(KinesisBroker::new(), |b| {
@@ -69,9 +75,9 @@ fn document() -> Spec {
 fn the_channel_reports_what_the_descriptor_holds() {
     let spec = document();
 
-    let bindings = serde_json::to_string_pretty(&spec.channels["orders"].bindings)
+    let bindings = serde_json::to_value(&spec.channels["orders"].bindings)
         .expect("a binding body serialized once at construction serializes again here");
-    assert_eq!(bindings, CHANNEL_BINDING.trim_end());
+    assert_eq!(bindings, snippet(CHANNEL_BINDING));
 }
 
 /// The key the mount site fixed on the policy travels with the message, which is where the
@@ -81,9 +87,9 @@ fn the_channel_reports_what_the_descriptor_holds() {
 fn the_message_reports_the_partition_key_the_mount_site_fixed() {
     let spec = document();
 
-    let bindings = serde_json::to_string_pretty(&spec.components.messages["Receipt"].bindings)
+    let bindings = serde_json::to_value(&spec.components.messages["Receipt"].bindings)
         .expect("a binding body serialized once at construction serializes again here");
-    assert_eq!(bindings, MESSAGE_BINDING.trim_end());
+    assert_eq!(bindings, snippet(MESSAGE_BINDING));
 }
 
 /// A Kinesis publish names the stream its records land in, and the policy holds no destination:
@@ -93,9 +99,9 @@ fn the_message_reports_the_partition_key_the_mount_site_fixed() {
 fn the_reply_channel_reports_the_stream_the_records_land_in() {
     let spec = document();
 
-    let bindings = serde_json::to_string_pretty(&spec.channels["receipts"].bindings)
+    let bindings = serde_json::to_value(&spec.channels["receipts"].bindings)
         .expect("a binding body serialized once at construction serializes again here");
-    assert_eq!(bindings, PUBLISH_CHANNEL_BINDING.trim_end());
+    assert_eq!(bindings, snippet(PUBLISH_CHANNEL_BINDING));
 }
 
 /// The destination reaches the channel object and stops there. A partition key is the record's
@@ -189,5 +195,33 @@ fn a_mount_site_reports_the_envelope_it_names() {
         framed_document()["channels"]["orders"]["bindings"]["x-ruststream-kinesis"]
             .get("envelope")
             .is_none()
+    );
+}
+
+#[subscriber(KinesisFanOut::new("ledger", ConsumerName::new("audit")).create_if_missing(2))]
+async fn audit(_order: &Order) -> HandlerOutcome {
+    HandlerOutcome::ack()
+}
+
+/// A fan-out subscription reports the stream and the consumer it reads as, and the envelope the
+/// mount site names; nothing polls, so no pause is reported.
+#[test]
+fn a_fan_out_channel_reports_its_stream_and_consumer() {
+    let app = RustStream::new(AppInfo::new("audit", "0.1.0"))
+        .with_broker(KinesisBroker::new(), |b| b.include(audit.envelope(NoOp)));
+    let spec = build_spec(&app);
+
+    let bindings = serde_json::to_value(&spec.channels["ledger"].bindings)
+        .expect("a binding body serialized once at construction serializes again here");
+    assert_eq!(
+        bindings,
+        serde_json::json!({
+            "x-ruststream-kinesis": {
+                "stream": "ledger",
+                "consumer": "audit",
+                "shardCount": 2,
+                "envelope": { "name": "none" }
+            }
+        })
     );
 }

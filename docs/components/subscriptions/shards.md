@@ -1,5 +1,5 @@
 ---
-sidebar_position: 5
+sidebar_position: 6
 title: Shards
 description: "A subscription lists shards every ten seconds, leases each one, reads it with one reader, and starts a split's children after their parents."
 ---

@@ -73,7 +73,13 @@ serde.workspace = true
 # version is dropped on publish.
 ruststream-example-suite = { git = "https://github.com/powersemmi/ruststream", branch = "main" }
 serde_json = "1"
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "test-util"] }
+# The fan-out reader's protocol cases replay recorded `SubscribeToShard` responses through the
+# SDK's own replay client; the event-stream frames are written with the SDK's own encoder.
+aws-smithy-http-client = { version = "1.5", features = ["test-util"] }
+aws-smithy-eventstream = "0.61"
+aws-smithy-types = "1"
+http = "1"
 
 # --- examples: subscriptions, settlement, leases ---
 
@@ -120,6 +126,15 @@ required-features = ["testing"]
 [[example]]
 name = "manual_kinesis_subscriptions_create"
 path = "examples/manual/kinesis_subscriptions_create.rs"
+required-features = ["testing"]
+
+[[example]]
+name = "kinesis_subscriptions_fan_out"
+required-features = ["testing"]
+
+[[example]]
+name = "manual_kinesis_subscriptions_fan_out"
+path = "examples/manual/kinesis_subscriptions_fan_out.rs"
 required-features = ["testing"]
 
 [[example]]

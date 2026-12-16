@@ -1,5 +1,5 @@
 ---
-sidebar_position: 3
+sidebar_position: 4
 title: create_if_missing
 description: "create_if_missing creates the stream with the shard count it names when it is missing, then waits up to a minute for it to become active."
 ---

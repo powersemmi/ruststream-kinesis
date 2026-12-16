@@ -31,6 +31,7 @@ This site holds the guides, one page per component and the architecture of the c
 - [Errors](https://powersemmi.github.io/ruststream-kinesis/latest/components/broker/errors/): `KinesisError`, the one error type of the crate
 - [Subscriptions](https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/): a stream name in `#[subscriber]` and the descriptor that carries every other setting
 - [KinesisStream](https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/kinesis-stream/): one stream, with its read pause and the shards it provisions when the stream is missing
+- [KinesisFanOut](https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/kinesis-fan-out/): one stream read as a registered enhanced fan-out consumer, with records pushed over SubscribeToShard and a price per shard-hour
 - [poll_interval](https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/poll-interval/): the pause between reads of an idle shard, against five reads a second per shard
 - [create_if_missing](https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/create-if-missing/): a missing stream created with the shard count it names
 - [KinesisSubscriberExt](https://powersemmi.github.io/ruststream-kinesis/latest/components/subscriptions/subscriber-ext/): `poll_interval` and `create_if_missing` on the mount chain

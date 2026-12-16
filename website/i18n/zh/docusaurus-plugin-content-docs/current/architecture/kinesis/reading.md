@@ -38,6 +38,43 @@ export const words = {
 
 迭代器在签发五分钟后过期。迭代器过期的读取者从检查点获取新的迭代器；尚无任何结算时，则从它读到的第一条记录获取，绝不从 `LATEST` 获取，因此不会跳过任何记录。被限流的读取等待一个轮询间隔，再用同一个迭代器重试。其他任何失败的读取都在订阅的流上报告，读取者等待一秒后用同一个迭代器重试，因为它仍然有效。连续失败十一次后，读取者停止并释放它的租约；订阅在下一次列出分片时重新获取该分片，新的读取者从旧读取者开始的地方读起。
 
-本 crate 使用流的共享吞吐量读取，即一个分片的所有消费者共用的每秒五次读取。增强型扇出是另一种读取模型：它通过 `SubscribeToShard` 为每个消费者提供专用的每秒 2 MB。生产者用 Kinesis Producer Library 聚合的记录报告为 [`KinesisError::AggregatedRecord`](api:ruststream_kinesis::KinesisError::AggregatedRecord)，不会交给处理器。
+[`KinesisStream`](api:ruststream_kinesis::KinesisStream) 使用流的共享吞吐量读取，即一个分片的所有消费者共用的每秒五次读取。生产者用 Kinesis Producer Library 聚合的记录报告为 [`KinesisError::AggregatedRecord`](api:ruststream_kinesis::KinesisError::AggregatedRecord)，不会交给处理器。
+
+## 扇出读取者
+
+[`KinesisFanOut`](api:ruststream_kinesis::KinesisFanOut) 把分片作为已注册的增强型扇出消费者来读取，每个分片有专用的每秒 2 MB。
+记录不再由读取者索取，而是由服务推送：每个分片对应一个 `SubscribeToShard` 调用。
+分片发现、租约、检查点以及子分片的顺序与上文相同。
+
+一次订阅最多持续五分钟，读取者紧接着最后收到的延续序列号打开下一次订阅。
+传输错误或错误事件同样会结束订阅，读取者以同样方式重新订阅。
+
+```mermaid
+sequenceDiagram
+    participant R as 读取者
+    participant K as Kinesis
+    R->>K: SubscribeToShard(消费者, 位置)
+    K-->>R: 事件：记录, 延续序列号
+    K-->>R: 事件：记录, 延续序列号
+    Note over K: 五分钟到期或出现错误
+    K-->>R: 订阅结束
+    R->>R: 等满五秒
+    R->>K: SubscribeToShard(消费者, 延续序列号之后)
+```
+
+同一个消费者对同一个分片的第二次订阅，如果距上一次不足五秒，服务会拒绝，所以读取者会先等满这段时间再重新订阅。
+定位会结束当前订阅并打开新的订阅，因此最多可能需要五秒才能生效。
+收到 `LimitExceeded` 时，读取者等待一秒。
+运行期间流或消费者被删除时，会在订阅上报告，并释放该分片的租约。
+
+只有上一个事件的全部记录都进入容量为 64 的投递通道后，才会读取下一个事件。
+未读取的字节留在 2 MiB 的 HTTP/2 流窗口中，读取者等待期间租约持续续期。
+每个扇出订阅通过自己独立连接池的 SDK 客户端读取。
+
+已关闭分片的最后一个事件带有 `ChildShards`。
+读取者等该事件的记录结算完毕后，写入检查点 `SHARD_END`。
+协调器在下一次列出分片时启动子分片，顺序在其父分片之后，与轮询读取者相同。
+
+消费者在启动时、订阅打开时注册，且从不注销。
 
 这一模型就是 Amazon Kinesis Data Streams 自己的模型（[`GetShardIterator`](https://docs.aws.amazon.com/kinesis/latest/APIReference/API_GetShardIterator.html)、[`GetRecords`](https://docs.aws.amazon.com/kinesis/latest/APIReference/API_GetRecords.html)、[增强型扇出](https://docs.aws.amazon.com/streams/latest/dev/enhanced-consumers.html)、[聚合](https://github.com/awslabs/amazon-kinesis-producer/blob/master/aggregation-format.md)）。

@@ -89,8 +89,12 @@ use aws_sdk_dynamodb::types::{
 use aws_sdk_kinesis::Client as KinesisClient;
 use aws_sdk_kinesis::client::Waiters as _;
 use aws_sdk_kinesis::operation::get_records::GetRecordsError;
+use aws_sdk_kinesis::operation::subscribe_to_shard::SubscribeToShardOutput;
 use aws_sdk_kinesis::primitives::Blob;
-use aws_sdk_kinesis::types::ShardIteratorType;
+use aws_sdk_kinesis::types::{
+    ConsumerStatus, PutRecordsRequestEntry, ShardIteratorType, StartingPosition,
+    SubscribeToShardEventStream,
+};
 use futures::StreamExt as _;
 use ruststream::runtime::RunningApp;
 use ruststream::{
@@ -127,6 +131,18 @@ const MAX_MESSAGES: usize = 1_000_000;
 const PAIRS: usize = 3;
 /// Worker threads both halves are driven on.
 const WORKERS: usize = 4;
+
+/// The name the enhanced fan-out consumer is registered under, on all three halves. A run's
+/// stream is its own, so one name never meets another run's.
+const CONSUMER: &str = "bench";
+/// How long the hand-written fan-out loop waits before it resubscribes after the service ends a
+/// subscription: the stack allows a new one within five seconds of the last.
+const RESUBSCRIBE_AFTER: Duration = Duration::from_secs(5);
+
+/// Records one `PutRecords` call of the fan-out fill carries: the service's limit.
+const FILL_BATCH: usize = 500;
+/// The fan-out scenario's fixed message count.
+const FAN_OUT_MESSAGES: usize = 50_000;
 
 /// The region both clients are built for. The emulator answers for any of them; naming one keeps
 /// the two halves on the same endpoint resolution.
@@ -553,7 +569,7 @@ impl Ingress {
 /// trip against the emulator takes long enough that a single caller would set the pace of every
 /// run and both halves would report the emulator's ingest rate. What the tasks share is a claim
 /// counter, so between them they publish exactly `messages` records.
-async fn feed(ingress: Ingress, stream: String, messages: usize, run: Run) -> Fed {
+async fn feed(ingress: Ingress, stream: String, messages: usize, run: Run, guarded: bool) -> Fed {
     let started = Instant::now();
     let body = Arc::new(json_body(BODY_BYTES));
     let claimed = Arc::new(AtomicUsize::new(0));
@@ -572,7 +588,7 @@ async fn feed(ingress: Ingress, stream: String, messages: usize, run: Run) -> Fe
                 if mine >= messages {
                     break;
                 }
-                while mine.saturating_sub(run.handled()) > MAX_IN_FLIGHT {
+                while guarded && mine.saturating_sub(run.handled()) > MAX_IN_FLIGHT {
                     throttled.fetch_add(1, Ordering::Relaxed);
                     sleep(Duration::from_micros(500)).await;
                 }
@@ -743,11 +759,33 @@ async fn consume(order: &Order, ctx: &mut Context<'_, KinesisContext, Run>) -> H
     HandlerOutcome::ack()
 }
 
+/// The same handler, read as a registered enhanced fan-out consumer.
+#[subscriber(KinesisFanOut::new(installed(), ConsumerName::new(CONSUMER)))]
+async fn consume_fan_out(
+    order: &Order,
+    ctx: &mut Context<'_, KinesisContext, Run>,
+) -> HandlerOutcome {
+    black_box((order.id, order.quantity));
+    ctx.state().arrived();
+    HandlerOutcome::ack()
+}
+
 async fn start(broker: KinesisBroker, run: Run) -> RunningApp {
     RustStream::new(AppInfo::new("kinesis-bench", "0.0.0"))
         .on_startup(async move |()| Ok::<_, Infallible>(run))
         .with_broker(broker, |b| {
             b.include(consume.start_at(KinesisPosition::horizon()))
+        })
+        .start()
+        .await
+        .expect("the service starts")
+}
+
+async fn start_fan_out(broker: KinesisBroker, run: Run) -> RunningApp {
+    RustStream::new(AppInfo::new("kinesis-bench", "0.0.0"))
+        .on_startup(async move |()| Ok::<_, Infallible>(run))
+        .with_broker(broker, |b| {
+            b.include(consume_fan_out.start_at(KinesisPosition::horizon()))
         })
         .start()
         .await
@@ -764,6 +802,18 @@ enum Scenario {
     InProcess,
     /// The `DynamoDB` store: a checkpoint is a conditional write to a second service.
     Dynamo,
+    /// An enhanced fan-out consumer: the shard's records are pushed through `SubscribeToShard`
+    /// and a checkpoint is an in-process write.
+    ///
+    /// The stream is filled before the window and the consumer then reads the backlog from the
+    /// trim horizon, on all three halves alike. The reason is the stack: it pushes a shard's
+    /// new records about every three seconds, while a backlog arrives in events right away, so a
+    /// consumer attached first and fed live would measure that cadence rather than the code.
+    /// Registering the consumer, waiting for it to be active and opening the first subscription
+    /// are startup cost outside the window, like creating the stream. The window runs from the
+    /// first delivery to the end of the last handler call, as on the other scenarios, and no
+    /// `GetRecords` call is made on any half.
+    FanOut,
 }
 
 impl Scenario {
@@ -771,6 +821,24 @@ impl Scenario {
         match self {
             Self::InProcess => "one shard, 512 B JSON, in-process checkpoints",
             Self::Dynamo => "one shard, 512 B JSON, DynamoDB checkpoints",
+            Self::FanOut => "one shard, 512 B JSON, enhanced fan-out",
+        }
+    }
+
+    /// A count fixed for the scenario, in place of the calibrated one.
+    ///
+    /// A fan-out run fills the stream before it reads, and the emulator takes a fill at a few
+    /// thousand records a second while it hands a backlog back a thousand times faster. A count
+    /// calibrated from the read rate would ask for a fill of minutes, so the count is fixed and
+    /// the run reads the backlog for a fraction of a second. `RUSTSTREAM_BENCH_FAN_OUT_MESSAGES`
+    /// overrides it.
+    fn fixed_messages(self) -> Option<usize> {
+        match self {
+            Self::FanOut => Some(number(
+                "RUSTSTREAM_BENCH_FAN_OUT_MESSAGES",
+                FAN_OUT_MESSAGES,
+            )),
+            Self::InProcess | Self::Dynamo => None,
         }
     }
 
@@ -779,7 +847,7 @@ impl Scenario {
     /// count without one of them taking an afternoon.
     fn probe_messages(self) -> usize {
         match self {
-            Self::InProcess => 5_000,
+            Self::InProcess | Self::FanOut => 5_000,
             Self::Dynamo => 500,
         }
     }
@@ -854,6 +922,9 @@ impl Stack {
 
 /// The hand-written half: one shard, read in a loop, decoded and checkpointed inline.
 async fn raw(config: &SdkConfig, scenario: Scenario, messages: usize) -> Sample {
+    if matches!(scenario, Scenario::FanOut) {
+        return raw_fan_out(config, messages).await;
+    }
     let stack = Stack::raise(config, scenario).await;
     // One client for reading and for publishing, which is the shape the crate gives its half: a
     // connected broker hands out one client and the publisher shares it with the subscription.
@@ -951,6 +1022,7 @@ async fn raw(config: &SdkConfig, scenario: Scenario, messages: usize) -> Sample 
         stack.names.stream.clone(),
         messages,
         run.clone(),
+        true,
     ));
     drain(&run, "raw").await;
     let reads = consuming.await.expect("the consuming task ends");
@@ -972,6 +1044,9 @@ async fn raw(config: &SdkConfig, scenario: Scenario, messages: usize) -> Sample 
 /// publisher cost over the client they wrap, and the runtime's own cost is the core crate's to
 /// publish.
 async fn adapter(config: &SdkConfig, scenario: Scenario, messages: usize) -> Sample {
+    if matches!(scenario, Scenario::FanOut) {
+        return adapter_fan_out(config, messages).await;
+    }
     let stack = Stack::raise(config, scenario).await;
     let mut broker = KinesisBroker::from_config(config.clone());
     if let Some(store) = stack.store(config) {
@@ -1014,6 +1089,7 @@ async fn adapter(config: &SdkConfig, scenario: Scenario, messages: usize) -> Sam
         stack.names.stream.clone(),
         messages,
         run.clone(),
+        true,
     ));
     drain(&run, "adapter").await;
     consuming.await.expect("the consuming task ends");
@@ -1033,6 +1109,9 @@ async fn adapter(config: &SdkConfig, scenario: Scenario, messages: usize) -> Sam
 /// The publisher is the crate's own here too, so what separates this loop from the adapter loop is
 /// the runtime alone: the handler, the dispatch and the settling around it.
 async fn framework(config: &SdkConfig, scenario: Scenario, messages: usize) -> Sample {
+    if matches!(scenario, Scenario::FanOut) {
+        return framework_fan_out(config, messages).await;
+    }
     let stack = Stack::raise(config, scenario).await;
     let mut broker = KinesisBroker::from_config(config.clone());
     if let Some(store) = stack.store(config) {
@@ -1051,9 +1130,252 @@ async fn framework(config: &SdkConfig, scenario: Scenario, messages: usize) -> S
         stack.names.stream.clone(),
         messages,
         run.clone(),
+        true,
     ));
     drain(&run, "framework").await;
     let fed = feeding.await.expect("the feeder ends");
+    app.shutdown().await.expect("the service stops");
+    let sample = Sample {
+        window: run.window(),
+        fed,
+        reads: 0,
+    };
+    stack.lower().await;
+    sample
+}
+
+// ---------------------------------------------------------------------------------------------
+// The enhanced fan-out scenario
+// ---------------------------------------------------------------------------------------------
+
+/// Fills the stream before the window, the same way for every half.
+///
+/// The feeder is the raw client's `PutRecord` on all three halves, so what differs between them
+/// is only the reader. It is not paced by the consumer: nothing reads yet.
+async fn fill(stack: &Stack, messages: usize) -> Fed {
+    let started = Instant::now();
+    let body = Arc::new(json_body(BODY_BYTES));
+    let claimed = Arc::new(AtomicUsize::new(0));
+    let retried = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::with_capacity(FEED_TASKS);
+    for _ in 0..FEED_TASKS {
+        let client = stack.kinesis.clone();
+        let stream = stack.names.stream.clone();
+        let body = Arc::clone(&body);
+        let claimed = Arc::clone(&claimed);
+        let retried = Arc::clone(&retried);
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let first = claimed.fetch_add(FILL_BATCH, Ordering::Relaxed);
+                if first >= messages {
+                    break;
+                }
+                let count = FILL_BATCH.min(messages - first);
+                let mut pending: Vec<PutRecordsRequestEntry> = (0..count)
+                    .map(|_| {
+                        PutRecordsRequestEntry::builder()
+                            .partition_key(PARTITION_KEY)
+                            .data(Blob::new(body.to_vec()))
+                            .build()
+                            .expect("the entry is complete")
+                    })
+                    .collect();
+                let mut attempts = 0;
+                while !pending.is_empty() {
+                    let output = client
+                        .put_records()
+                        .stream_name(&stream)
+                        .set_records(Some(pending.clone()))
+                        .send()
+                        .await
+                        .expect("the stack takes a batch");
+                    if output.failed_record_count().unwrap_or(0) == 0 {
+                        break;
+                    }
+                    // A shard asking for a slower cadence refuses part of a batch: the refused
+                    // entries are sent again, the accepted ones are not.
+                    pending = pending
+                        .into_iter()
+                        .zip(output.records())
+                        .filter(|(_, result)| result.error_code().is_some())
+                        .map(|(entry, _)| entry)
+                        .collect();
+                    attempts += 1;
+                    retried.fetch_add(1, Ordering::Relaxed);
+                    assert!(attempts < PUT_ATTEMPTS, "the stack refuses a batch");
+                    sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("a filling task ends");
+    }
+    Fed {
+        took: started.elapsed(),
+        throttled: retried.load(Ordering::Relaxed),
+    }
+}
+
+/// What the hand-written loop does to open a subscription: register the consumer once, wait for
+/// it to be active, and return its ARN.
+async fn register_consumer(client: &KinesisClient, stream: &str) -> String {
+    let stream_arn = client
+        .describe_stream_summary()
+        .stream_name(stream)
+        .send()
+        .await
+        .expect("the stack describes the stream")
+        .stream_description_summary()
+        .expect("the summary is there")
+        .stream_arn()
+        .to_owned();
+    let consumer_arn = client
+        .register_stream_consumer()
+        .stream_arn(&stream_arn)
+        .consumer_name(CONSUMER)
+        .send()
+        .await
+        .expect("the consumer registers")
+        .consumer()
+        .expect("the consumer is there")
+        .consumer_arn()
+        .to_owned();
+    loop {
+        let active = client
+            .describe_stream_consumer()
+            .consumer_arn(&consumer_arn)
+            .send()
+            .await
+            .expect("the stack describes the consumer")
+            .consumer_description()
+            .is_some_and(|consumer| *consumer.consumer_status() == ConsumerStatus::Active);
+        if active {
+            return consumer_arn;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// One `SubscribeToShard` call, from the trim horizon or after the last continuation seen.
+async fn subscribe_to_shard(
+    client: &KinesisClient,
+    consumer_arn: &str,
+    shard: &str,
+    after: Option<&str>,
+) -> SubscribeToShardOutput {
+    let position = after
+        .map_or_else(
+            || StartingPosition::builder().r#type(ShardIteratorType::TrimHorizon),
+            |sequence| {
+                StartingPosition::builder()
+                    .r#type(ShardIteratorType::AfterSequenceNumber)
+                    .sequence_number(sequence)
+            },
+        )
+        .build()
+        .expect("the position is complete");
+    client
+        .subscribe_to_shard()
+        .consumer_arn(consumer_arn)
+        .shard_id(shard)
+        .starting_position(position)
+        .send()
+        .await
+        .expect("the stack opens a subscription")
+}
+
+/// The hand-written fan-out half: register, subscribe, `recv` in a loop, decode, checkpoint.
+async fn raw_fan_out(config: &SdkConfig, messages: usize) -> Sample {
+    let stack = Stack::raise(config, Scenario::FanOut).await;
+    let client = KinesisClient::new(config);
+    let checkpoint = stack.checkpoint();
+    let fed = fill(&stack, messages).await;
+
+    let consumer_arn = register_consumer(&client, &stack.names.stream).await;
+    let mut subscription = subscribe_to_shard(&client, &consumer_arn, &stack.shard, None).await;
+    let run = Run::new(messages);
+    let mut last: Option<String> = None;
+    'reading: loop {
+        match subscription.event_stream.recv().await {
+            Ok(Some(SubscribeToShardEventStream::SubscribeToShardEvent(event))) => {
+                for record in event.records() {
+                    let order: Order =
+                        serde_json::from_slice(record.data().as_ref()).expect("the body decodes");
+                    black_box((order.id, order.quantity));
+                    let done = run.arrived();
+                    checkpoint.record(record.sequence_number()).await;
+                    if done {
+                        break 'reading;
+                    }
+                }
+                last = Some(event.continuation_sequence_number().to_owned());
+            }
+            Ok(Some(_)) => {}
+            // The service ended the subscription (or the stream broke): it is renewed from the
+            // last continuation after the pause the stack asks for.
+            Ok(None) | Err(_) => {
+                sleep(RESUBSCRIBE_AFTER).await;
+                subscription =
+                    subscribe_to_shard(&client, &consumer_arn, &stack.shard, last.as_deref()).await;
+            }
+        }
+    }
+    let sample = Sample {
+        window: run.window(),
+        fed,
+        reads: 0,
+    };
+    stack.lower().await;
+    sample
+}
+
+/// The crate's own subscription over `KinesisFanOut`, pulled, decoded and acked.
+async fn adapter_fan_out(config: &SdkConfig, messages: usize) -> Sample {
+    let stack = Stack::raise(config, Scenario::FanOut).await;
+    let connected = KinesisBroker::from_config(config.clone())
+        .connect()
+        .await
+        .expect("the broker connects");
+    let fed = fill(&stack, messages).await;
+    let mut subscriber = StartAt::new(
+        KinesisFanOut::new(stack.names.stream.clone(), ConsumerName::new(CONSUMER)),
+        KinesisPosition::horizon(),
+    )
+    .subscribe(&connected)
+    .await
+    .expect("the subscription opens");
+
+    let run = Run::new(messages);
+    let mut deliveries = pin!(subscriber.stream());
+    while let Some(delivery) = deliveries.next().await {
+        let message = delivery.expect("the subscription delivers");
+        let order: Order = serde_json::from_slice(message.payload()).expect("the body decodes");
+        black_box((order.id, order.quantity));
+        let done = run.arrived();
+        message.ack().await.expect("the ack succeeds");
+        if done {
+            break;
+        }
+    }
+    let sample = Sample {
+        window: run.window(),
+        fed,
+        reads: 0,
+    };
+    connected.shutdown().await.expect("the broker shuts down");
+    stack.lower().await;
+    sample
+}
+
+/// The service over `KinesisFanOut`: the same handler as the polling half.
+async fn framework_fan_out(config: &SdkConfig, messages: usize) -> Sample {
+    let stack = Stack::raise(config, Scenario::FanOut).await;
+    let fed = fill(&stack, messages).await;
+    let run = Run::new(messages);
+    install(&stack.names.stream);
+    let app = start_fan_out(KinesisBroker::from_config(config.clone()), run.clone()).await;
+    drain(&run, "framework").await;
     app.shutdown().await.expect("the service stops");
     let sample = Sample {
         window: run.window(),
@@ -1127,11 +1449,14 @@ async fn measure(
     trip: Duration,
 ) -> Measured {
     // The probe is the warm-up as well: its result is thrown away, and the rate it measured sets
-    // a count that makes every run below last at least `seconds`.
+    // a count that makes every run below last at least `seconds`. A scenario with a fixed count
+    // still warms up on the probe and keeps its count.
     let probe_messages = scenario.probe_messages();
     let probe = raw(config, scenario, probe_messages).await;
-    let messages = ((probe.rate(probe_messages) * seconds * MARGIN) as usize)
-        .clamp(probe_messages, MAX_MESSAGES);
+    let messages = scenario.fixed_messages().unwrap_or_else(|| {
+        ((probe.rate(probe_messages) * seconds * MARGIN) as usize)
+            .clamp(probe_messages, MAX_MESSAGES)
+    });
     println!(
         "{}: {messages} messages per run\n{}",
         scenario.name(),
@@ -1310,8 +1635,17 @@ fn main() {
         trip.as_secs_f64() * 1e3
     );
 
-    let measured: Vec<Measured> = [Scenario::InProcess, Scenario::Dynamo]
+    // A word on the command line (`just bench fan-out`) keeps the scenarios whose name holds it;
+    // with none, every scenario runs. Flags the harness passes are not words.
+    let filters: Vec<String> = env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    let measured: Vec<Measured> = [Scenario::InProcess, Scenario::Dynamo, Scenario::FanOut]
         .into_iter()
+        .filter(|scenario| {
+            filters.is_empty() || filters.iter().any(|word| scenario.name().contains(word))
+        })
         .map(|scenario| runtime.block_on(measure(scenario, &config, pairs, seconds, trip)))
         .collect();
 

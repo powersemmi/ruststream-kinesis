@@ -36,6 +36,8 @@ from the framework; this crate is the transport.
 - **Leases per stream and shard:** a lease and its checkpoint belong to a stream and a shard
   together, so one lease store serves every stream a broker consumes. Instances share them
   through DynamoDB behind the `dynamodb-lease` feature.
+- **Enhanced fan-out:** `KinesisFanOut` reads a stream as a registered consumer with read
+  throughput of its own, and records are pushed as they arrive.
 - **Batches** sized at the mount site and read with one `GetRecords` call.
 - **Start positions and repositioning:** the horizon, the tip, a timestamp or a captured record.
 - **The partition key** as a per-message setting.

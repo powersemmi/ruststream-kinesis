@@ -137,6 +137,13 @@ impl<Client: SdkClient> RuntimeClients<Client> {
         &self.client
     }
 
+    /// A client of its own, built from the same configuration: the credentials provider and its
+    /// cache are shared, the HTTP client and its connection pool are new. A caller that holds
+    /// long-lived streams keeps their flow control off the connections every other request uses.
+    pub(crate) fn detached(&self) -> Client {
+        Client::build(&self.config, &self.overrides)
+    }
+
     /// Runs `request` with the client of the runtime this call runs on.
     ///
     /// `request` builds the operation (the SDK's fluent builder takes its own reference to the

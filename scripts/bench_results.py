@@ -199,6 +199,7 @@ CODE_SCENARIOS = [
     ("one shard, JSON decode into a small struct, ack each", "consume/service", True),
     ("one shard, reply with PutRecord through this crate's default policy", "reply/service", True),
     ("one shard, batches of 64, one read per batch", "batch/service", True),
+    ("one shard, enhanced fan-out, JSON decode into a small struct, ack each", "fan_out/service", True),
 ]
 
 # The three runs of every code scenario, by the benchmark id that carries each: the cold start on
