@@ -1,7 +1,7 @@
 ---
 sidebar_position: 2
 title: KinesisFanOut
-description: "KinesisFanOut describes one subscription as a registered enhanced fan-out consumer: records are pushed to it over SubscribeToShard, with read throughput of its own."
+description: "KinesisFanOut describes a subscription as a registered enhanced fan-out consumer: records are pushed to it over SubscribeToShard, with its own read throughput."
 ---
 
 import Tabs from '@theme/Tabs';
