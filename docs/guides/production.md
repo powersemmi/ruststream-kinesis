@@ -42,6 +42,7 @@ That request is the check of the first subscription's stream, at startup, so a s
 So the example builds it with `SdkConfig::builder()`, which does no I/O.
 The profile provider reads the `orders-service` profile on the first request; a profile with a `role_arn` assumes that role.
 The pinned behaviour version keeps the SDK's defaults from changing under the service when the SDK is updated.
+The SDK marks a pinned version deprecated once a newer one ships, so the function that pins it allows the `deprecated` lint.
 The broker keeps every setting of the configuration except an [`endpoint` or a `region`](../components/broker/endpoint.md) named on the broker itself, which replace the configuration's own.
 A [`DynamoLeaseStore`](../components/leases/dynamo-lease-store.md) takes the same configuration ([Several instances](leases.md)).
 The example needs two more dependencies:
