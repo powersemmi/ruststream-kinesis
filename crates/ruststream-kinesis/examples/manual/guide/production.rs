@@ -25,7 +25,7 @@ fn aws_config() -> SdkConfig {
         .profile_name("orders-service")
         .build();
     SdkConfig::builder()
-        .behavior_version(BehaviorVersion::v2026_01_12())
+        .behavior_version(BehaviorVersion::v2026_12_14())
         .region(Region::new("eu-west-1"))
         .credentials_provider(SharedCredentialsProvider::new(credentials))
         .build()
