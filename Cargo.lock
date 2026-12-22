@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-kinesis"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.3"
 dependencies = [
  "aws-config",
  "aws-sdk-dynamodb",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-kinesis-bench"
-version = "0.8.0-rc.2"
+version = "0.8.0-rc.3"
 dependencies = [
  "aws-config",
  "aws-sdk-dynamodb",
