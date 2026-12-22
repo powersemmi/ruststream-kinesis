@@ -34,7 +34,7 @@ SDK 在为第一个请求签名时读取凭据。这个请求就是启动时对�
 </TabItem>
 </Tabs>
 
-[`KinesisBroker::from_config`](api:ruststream_kinesis::KinesisBroker::from_config) 接收服务构建的 `SdkConfig`。`aws_config` 用一个 `async` 加载器从环境构建配置，而应用函数是同步的。所以示例用不做任何 I/O 的 `SdkConfig::builder()` 构建配置。配置文件提供者在第一个请求时读取 `orders-service` 配置文件；带有 `role_arn` 的配置文件会代入该角色。固定的行为版本让 SDK 更新时，它的默认值不会在服务不知情时改变。Broker 保留配置的全部设置，只有在 Broker 自身上指定的 [`endpoint` 和 `region`](../components/broker/endpoint.md) 会取代配置中的值。[`DynamoLeaseStore`](../components/leases/dynamo-lease-store.md) 接收同一份配置（[多个实例](leases.md)）。示例还需要两个依赖：
+[`KinesisBroker::from_config`](api:ruststream_kinesis::KinesisBroker::from_config) 接收服务构建的 `SdkConfig`。`aws_config` 用一个 `async` 加载器从环境构建配置，而应用函数是同步的。所以示例用不做任何 I/O 的 `SdkConfig::builder()` 构建配置。配置文件提供者在第一个请求时读取 `orders-service` 配置文件；带有 `role_arn` 的配置文件会代入该角色。固定的行为版本让 SDK 更新时，它的默认值不会在服务不知情时改变。新版本发布后，SDK 会把固定的版本标记为已弃用，所以固定它的函数允许 `deprecated` lint。Broker 保留配置的全部设置，只有在 Broker 自身上指定的 [`endpoint` 和 `region`](../components/broker/endpoint.md) 会取代配置中的值。[`DynamoLeaseStore`](../components/leases/dynamo-lease-store.md) 接收同一份配置（[多个实例](leases.md)）。示例还需要两个依赖：
 
 ```toml title="Cargo.toml"
 [dependencies]

@@ -15,12 +15,14 @@ use serde::{Deserialize, Serialize};
 // --8<-- [start:config]
 /// The AWS configuration of the service: a pinned behaviour version, its region, and the
 /// credentials of the `orders-service` profile, read when the first request is signed.
+// The pinned version is what this example teaches, so it stays pinned when the SDK deprecates it.
+#[allow(deprecated)]
 fn aws_config() -> SdkConfig {
     let credentials = ProfileFileCredentialsProvider::builder()
         .profile_name("orders-service")
         .build();
     SdkConfig::builder()
-        .behavior_version(BehaviorVersion::v2026_01_12())
+        .behavior_version(BehaviorVersion::v2026_12_14())
         .region(Region::new("eu-west-1"))
         .credentials_provider(SharedCredentialsProvider::new(credentials))
         .build()
