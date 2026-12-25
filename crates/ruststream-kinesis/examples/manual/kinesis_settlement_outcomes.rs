@@ -33,8 +33,8 @@ impl MessageHeaders for Entry {
 }
 
 // --8<-- [start:outcomes]
-/// Books each entry. An empty entry is retired; a refund waits for the payment it returns, and
-/// holds the shard's checkpoint in front of it until then.
+/// Books each entry. An empty entry is retired. This version cannot book a refund, so the refund
+/// holds the shard's checkpoint in front of it, and the version that can will read it.
 struct Book;
 
 impl Handle<Entry> for Book {

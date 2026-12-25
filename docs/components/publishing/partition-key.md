@@ -24,6 +24,7 @@ A test reads the options of a slot's publishes with `tb.out::<Slot>().with_optio
 ## Example
 
 Every journal entry of one tenant carries the tenant as its key, so the journal keeps each tenant's order.
+An order whose entry is refused is retried at once and after four deliveries leaves for `orders.unjournalled`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

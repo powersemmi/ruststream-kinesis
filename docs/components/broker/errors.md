@@ -32,7 +32,7 @@ The enum is `#[non_exhaustive]`, so a `match` on it ends with a wildcard arm.
 
 ## Example
 
-An archive record the service refuses is logged with its cause, and the invoice is settled as a retry.
+An archive record the service refuses is logged with its cause, and the invoice is retried at once.
 The mount site caps the retries at three deliveries, and then the invoice leaves for `invoices.unarchived`.
 
 <Tabs groupId="api">

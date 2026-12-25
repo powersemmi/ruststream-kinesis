@@ -8,6 +8,7 @@
 use std::process::ExitCode;
 
 use ruststream::runtime::cli::run_main;
+
 use ruststream_kinesis::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,8 @@ struct Archive;
 
 // --8<-- [start:handler]
 /// Archives each invoice under its customer's reference, so one customer's invoices stay in
-/// order. A record the service refuses is logged with its cause and retried; the mount site caps
-/// the retries.
+/// order. A record the service refuses is logged with its cause and retried at once; the mount
+/// site caps the retries.
 struct File;
 
 impl<Entry> Handle<Invoice, (), Outs<(Entry,)>> for File
@@ -125,8 +126,6 @@ mod tests {
             .message(&invoice)
             .publish()
             .await?;
-        tb.settle().await?;
-
         tb.broker::<KinesisBroker>()
             .subscriber("invoices")
             .assert_called(3)

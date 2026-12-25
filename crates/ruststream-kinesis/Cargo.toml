@@ -62,7 +62,8 @@ tracing.workspace = true
 [dev-dependencies]
 # `cbor` earns its place in one check: a per-message step must not cost the mount site's codec,
 # and proving that needs a second codec to mount.
-ruststream = { workspace = true, features = ["conformance", "testing", "macros", "json", "cbor", "msgpack"] }
+# `logging` is for the examples whose `main` is their own and installs the console logger.
+ruststream = { workspace = true, features = ["conformance", "testing", "macros", "json", "cbor", "msgpack", "logging"] }
 # A registration on the manual path is documented by default, so its message type derives
 # `JsonSchema` whether or not the test turns the `asyncapi` feature on (the core re-exports
 # `schemars` only under that feature).

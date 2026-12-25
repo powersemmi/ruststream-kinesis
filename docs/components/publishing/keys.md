@@ -30,6 +30,7 @@ On delivery the subscription reports the key under the [same header](../context/
 ## Example
 
 Every shipment of one customer carries the customer as its key, so the warehouse reads them in order.
+An order whose shipment is refused, as a key outside those bounds is, is retried at once and after four deliveries leaves for `orders.unshipped`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

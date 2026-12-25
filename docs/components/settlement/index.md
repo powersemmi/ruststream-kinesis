@@ -27,7 +27,8 @@ In a [`TestApp`](api:ruststream::testing::TestApp) test the in-process transport
 
 ## Example
 
-An entry is booked, an empty one is retired, and a refund holds the checkpoint until the payment it returns is booked.
+An entry is booked and an empty one is retired.
+This version cannot book a refund, so the refund holds the checkpoint in front of it, and the version that can will read it.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

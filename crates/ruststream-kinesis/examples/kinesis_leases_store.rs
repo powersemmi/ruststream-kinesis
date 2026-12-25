@@ -20,8 +20,8 @@ struct StockChange {
 }
 
 // --8<-- [start:store]
-/// Applies each stock change. Every instance of the service runs this handler; the lease store
-/// decides which instance reads which shard.
+/// Applies each stock change. Instances that share a lease store all run this handler, and the
+/// store decides which instance reads which shard.
 #[subscriber(KinesisStream::new("inventory"))]
 async fn apply(change: &StockChange) -> HandlerOutcome {
     tracing::info!(change.sku, change.delta, "stock changed");
@@ -40,6 +40,8 @@ fn app() -> impl App {
         .endpoint("http://localhost:4566")
         .test_credentials()
         .region("us-east-1");
+    // This store lives in one process, so it serves one instance. Instances share a stream's
+    // shards through a store they all reach, `DynamoLeaseStore` (see `kinesis_leases.rs`).
     service(broker, Arc::new(MemoryLeaseStore::new()))
 }
 

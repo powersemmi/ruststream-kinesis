@@ -83,16 +83,26 @@ use crate::message::{PARTITION_KEY_HEADER, SEQUENCE_HEADER, SHARD_HEADER};
 ///         headers: EnvelopeHeaders<'_>,
 ///         payload: BytesMut,
 ///     ) -> Result<Vec<u8>, EnvelopeError> {
-///         let mut record = Vec::with_capacity(payload.len() + 32);
+///         let mut tenant = None;
 ///         for (name, value) in headers.iter() {
 ///             if name != "tenant" {
 ///                 return Err(EnvelopeError::unsupported_header(name));
 ///             }
-///             record.extend_from_slice(PREFIX);
-///             record.extend_from_slice(value);
-///             record.push(b'\n');
+///             tenant = Some(value);
 ///         }
+///         let mut record = Vec::with_capacity(payload.len() + 32);
+///         let written = tenant.map(|tenant| {
+///             record.extend_from_slice(PREFIX);
+///             record.extend_from_slice(tenant);
+///             record.push(b'\n');
+///             (tenant, record.len())
+///         });
 ///         record.extend_from_slice(&payload);
+///         // A tenant with a line break, or a payload that begins like the line, would be read
+///         // back as something else, so such a record is not written.
+///         if Self::split(&record) != written {
+///             return Err(EnvelopeError::Other("the record would not read back".into()));
+///         }
 ///         Ok(record)
 ///     }
 ///
@@ -130,7 +140,36 @@ use crate::message::{PARTITION_KEY_HEADER, SEQUENCE_HEADER, SHARD_HEADER};
 ///         b.include(on_order.envelope(TenantLine))
 ///     })
 /// }
+/// #
+/// # #[cfg(feature = "testing")]
+/// # #[tokio::main(flavor = "current_thread")]
+/// # pub async fn refusals() {
+/// #     use ruststream::testing::InProcess;
+/// #     use ruststream::{OutgoingMessage, Publisher};
+/// #     let broker = KinesisBroker::new().envelope(TenantLine);
+/// #     let publisher = broker.connect_in_process().await.expect("connects").publisher();
+/// #     for (tenant, payload, accepted) in [
+/// #         (Some("acme"), &b"{}"[..], true),
+/// #         (Some("acme"), b"tenant=other\n{}", true),
+/// #         (None, b"tenant=other, no line break", true),
+/// #         (Some("ac\nme"), b"{}", false),
+/// #         (None, b"tenant=other\n{}", false),
+/// #     ] {
+/// #         let mut headers = HeaderMap::new();
+/// #         if let Some(tenant) = tenant {
+/// #             headers.insert("tenant", tenant);
+/// #         }
+/// #         let message = OutgoingMessage::new("orders", payload).with_headers(headers);
+/// #         let published = publisher.publish(message, None).await;
+/// #         assert_eq!(published.is_ok(), accepted, "tenant {tenant:?}, payload {payload:?}");
+/// #     }
 /// # }
+/// # }
+/// # #[cfg(feature = "testing")]
+/// # fn main() {
+/// #     demo::refusals();
+/// # }
+/// # #[cfg(not(feature = "testing"))]
 /// # fn main() {}
 /// ```
 #[diagnostic::on_unimplemented(
