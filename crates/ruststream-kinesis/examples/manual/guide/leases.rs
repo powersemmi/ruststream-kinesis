@@ -5,7 +5,8 @@
 //! docker compose -f docker-compose.test.yml up -d --wait
 //! export AWS_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
 //!     AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
-//! aws dynamodb create-table --table-name warehouse-leases \
+//! docker compose -f docker-compose.test.yml exec localstack \
+//!     awslocal dynamodb create-table --table-name warehouse-leases \
 //!     --attribute-definitions AttributeName=lease_key,AttributeType=S \
 //!     --key-schema AttributeName=lease_key,KeyType=HASH --billing-mode PAY_PER_REQUEST
 //! cargo run --example manual_guide_leases --features testing,dynamodb-lease,ruststream/logging

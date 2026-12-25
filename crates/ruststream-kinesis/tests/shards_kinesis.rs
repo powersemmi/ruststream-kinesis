@@ -737,9 +737,10 @@ const BACKLOG: usize = 100;
 /// Longer than the reader's renewal cadence, so a reader that renews while it waits is seen to.
 const RENEWAL: Duration = Duration::from_secs(8);
 
-/// The shared lease store an instance sees, with a switch that makes it answer the next renewal
-/// as fenced, the answer an instance gets once another took its shard. Every renewal is reported,
-/// so the test sees when the reader renewed, not only that it eventually did.
+/// The shared lease store an instance sees, with a switch that hands its shard to another: from
+/// then on renewals answer as fenced and the shard cannot be taken again, so the coordinator's next
+/// pass does not restart the reader. Every renewal is reported, so the test sees when the reader
+/// renewed, not only that it eventually did.
 #[derive(Default)]
 struct Fenceable {
     leases: MemoryLeaseStore,
@@ -755,7 +756,12 @@ impl LeaseStore for Fenceable {
         owner: &'a str,
         ttl: Duration,
     ) -> BoxFuture<'a, Result<bool, LeaseError>> {
-        self.leases.acquire(key, owner, ttl)
+        Box::pin(async move {
+            if self.fenced.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            self.leases.acquire(key, owner, ttl).await
+        })
     }
 
     fn renew<'a>(
