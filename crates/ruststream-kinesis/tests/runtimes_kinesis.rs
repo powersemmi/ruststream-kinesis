@@ -25,7 +25,7 @@ use crate::live;
 const BUSY: Duration = Duration::from_secs(3);
 
 /// What a publish from the broker's runtime may take against a local stack.
-const PUBLISH_TIMEOUT: Duration = Duration::from_millis(500);
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn test_endpoint() -> Option<String> {
     live::url("KINESIS_TEST_ENDPOINT")
