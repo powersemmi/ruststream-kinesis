@@ -44,6 +44,7 @@ Orders are stored up to 500 at a time; refunds are reviewed up to 100 at a time.
 ## One outcome per record
 
 Only the unapproved refund comes back, as a copy published after the delay.
+After four deliveries it leaves for `refunds.review`, as the mount above declares.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

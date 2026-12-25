@@ -20,7 +20,7 @@ It is a new record at the tip of that shard, so it loses its place among the rec
 Every consumer of the stream reads the copy, since it is an ordinary record of the stream.
 The copy waits in the service's memory, so it is at-most-once over the delay: a process that exits before the timer fires loses it.
 [`max_attempts(n)`](./dead-letters.md) caps the deliveries of one record, and [`out_retry`](./out-retry.md) replaces the publisher the copies leave through.
-Where the order of a key matters more than the delay, a plain [`retry`](./index.md) holds the shard's checkpoint instead.
+A [`retry`](./index.md) with neither a cap nor a dead-letter stream publishes no copy and holds the shard's checkpoint instead; it does not keep the order of a key either, since later records are still delivered and handled.
 
 ## Example
 

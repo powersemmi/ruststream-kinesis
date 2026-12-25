@@ -19,7 +19,8 @@ A record is written the way the publisher writes it for the service: the [partit
 It is read back by the same decoding, so a delivery carries the [position](../positions/index.md), the [three headers](../context/headers.md) and the context a record from a shard carries.
 Each stream is one retained log with one shard, so every record of a stream is ordered against every other.
 A subscription opens at the tip, and [`start_at`](../positions/start-at.md) and a [seek](../positions/seek.md) read the retained log again from the position they name.
-A plain [`retry`](../settlement/index.md) is a requeue the stream cannot perform, so the record does not come back; a [`retry_after`](../settlement/retry-after.md) copy does, once `tb.advance()` passes its delay under `tokio::time::pause()`.
+A plain [`retry`](../settlement/index.md) with neither a cap nor a dead-letter stream is a requeue the stream cannot perform, so the record does not come back.
+Under [`max_attempts`](../settlement/dead-letters.md) it is a copy published at once, and that comes back; so does a [`retry_after`](../settlement/retry-after.md) copy, once `tb.advance()` passes its delay under `tokio::time::pause()`.
 
 The transport refuses what the service refuses.
 A stream name the service does not accept, a partition key outside 1 to 256 characters, and a record over 10 MiB, the most a stream can be configured to take, are refused with the service's error.
@@ -57,7 +58,8 @@ The first test publishes a payment and reads how the handler settled it and what
 </TabItem>
 </Tabs>
 
-A payment whose account is too long to be a partition key cannot be booked: the transport refuses the entry, as the service would, and the handler settles the payment as a retry.
+A payment whose account is too long to be a partition key cannot be booked: the transport refuses the entry, as the service would, and the handler asks for an immediate retry.
+The mount caps the payment at four deliveries and then sends it to `payments.refused`, where the test finds it.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

@@ -4,7 +4,14 @@
 //!
 //! ```text
 //! cargo test --example kinesis_replies --features testing
-//! cargo run --example kinesis_replies --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! docker compose -f docker-compose.test.yml exec localstack \
+//!     awslocal kinesis create-stream --stream-name orders --shard-count 1
+//! docker compose -f docker-compose.test.yml exec localstack \
+//!     awslocal kinesis create-stream --stream-name receipts --shard-count 1
+//! export AWS_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
+//!     AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
+//! cargo run --example kinesis_replies --features testing,ruststream/logging -- run
 //! ```
 
 use serde::{Deserialize, Serialize};

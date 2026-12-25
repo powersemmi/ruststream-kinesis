@@ -2,8 +2,8 @@
 //! between reads, and page views read in batches of up to 500.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_consuming --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! cargo run --example guide_consuming --features testing,ruststream/logging -- run
 //! ```
 
 use std::time::Duration;

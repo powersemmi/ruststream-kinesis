@@ -28,7 +28,7 @@ Records leave through the [`KinesisPublish`](../publishing/index.md) policy, the
 
 The service reads the stream `orders`.
 The region and the credentials come from the environment it runs in.
-`cargo run --example kinesis_service --features testing -- run` starts it.
+`cargo run --example kinesis_service --features testing,ruststream/logging -- run` starts it.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

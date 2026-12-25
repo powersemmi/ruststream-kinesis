@@ -83,6 +83,7 @@ A test of a broker in an envelope of the service's own registers that broker onc
 ### The default envelope
 
 A payment's signature, raw bytes no text header could carry, travels in the envelope and reaches the handler unchanged.
+The ledger entry grows with the signature, so a payment whose entry Kinesis refuses is retried at once and leaves for `payments.unrecorded` after four deliveries.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

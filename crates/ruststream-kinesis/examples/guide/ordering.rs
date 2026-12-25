@@ -3,8 +3,12 @@
 //! ordered as a whole.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_ordering --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! docker compose -f docker-compose.test.yml exec localstack \
+//!     awslocal kinesis create-stream --stream-name receipts --shard-count 1
+//! docker compose -f docker-compose.test.yml exec localstack \
+//!     awslocal kinesis create-stream --stream-name customer-orders.unposted --shard-count 1
+//! cargo run --example guide_ordering --features testing,ruststream/logging -- run
 //! ```
 
 // A test drives the app on its own task; the app's cold path carries no `Send`.
@@ -34,6 +38,10 @@ struct Entry {
 struct Journal;
 
 /// Posts each order to the journal, under the customer as its partition key.
+///
+/// Kinesis can refuse a customer as a partition key every time, so the mount site caps the
+/// deliveries. A retried order is a copy published at the tip of its shard, behind the customer's
+/// orders already in the stream.
 #[subscriber(
     KinesisStream::new("customer-orders").create_if_missing(2),
     workers(4, by_key)
@@ -78,6 +86,9 @@ async fn confirm(entry: &Entry) -> Receipt {
 fn service(broker: KinesisBroker) -> RustStream {
     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
         b.include(post)
+            // Four deliveries per order, then it leaves for a stream an operator reads.
+            .max_attempts(nonzero!(4))
+            .dead_letter("customer-orders.unposted")
             .out(Journal, Publish::default())
             // One key for every receipt: one shard, so the receipts keep one order between them.
             .include(confirm)
@@ -191,6 +202,31 @@ mod tests {
             .published::<Receipt>("receipts")
             .assert_called(6)
             .with_header(PARTITION_KEY_HEADER, "receipts");
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_customer_kinesis_refuses_leaves_for_the_dead_letter_stream()
+    -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(service(KinesisBroker::new())).await?;
+        // A partition key is 1 to 256 characters, so the journal entry of this order is refused.
+        let order = Order {
+            id: 7,
+            customer: "a".repeat(300),
+        };
+
+        tb.broker::<KinesisBroker>()
+            .message(&order)
+            .publish()
+            .await?;
+        tb.broker::<KinesisBroker>()
+            .subscriber("customer-orders")
+            .assert_called(4);
+        tb.broker::<KinesisBroker>()
+            .published::<Order>("customer-orders.unposted")
+            .assert_called_once()
+            .with(&order);
         tb.shutdown().await?;
         Ok(())
     }

@@ -63,14 +63,17 @@ where
             .map_err(|_| HandlerOutcome::retry())
     }
 }
-// --8<-- [end:keys]
 
 fn app() -> impl App {
     RustStream::new(AppInfo::new("shipping", "0.1.0")).with_broker(KinesisBroker::new(), |b| {
+        // Four deliveries per order, then the record leaves for a stream an operator reads.
         b.include(subscriber(KinesisStream::new("orders"), Ship).build())
             .out(Shipments, Publish::default())
+            .max_attempts(nonzero!(4))
+            .dead_letter("orders.unshipped")
     })
 }
+// --8<-- [end:keys]
 
 fn main() -> ExitCode {
     run_main(app)
@@ -85,6 +88,27 @@ mod tests {
     use ruststream_kinesis::prelude::*;
 
     use super::{Order, Shipment, Shipments, app};
+
+    #[tokio::test]
+    async fn an_order_with_an_unusable_key_is_set_aside() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        // A partition key is 1 to 256 characters, so the shipment of this customer is refused.
+        tb.broker::<KinesisBroker>()
+            .message(&Order {
+                id: 7,
+                customer: "a".repeat(300),
+            })
+            .publish()
+            .await?;
+        tb.broker::<KinesisBroker>()
+            .subscriber("orders")
+            .assert_called(4);
+        tb.broker::<KinesisBroker>()
+            .published::<Order>("orders.unshipped")
+            .assert_called_once();
+        tb.shutdown().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_shipment_is_keyed_by_its_customer() -> Result<(), Box<dyn Error>> {

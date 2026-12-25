@@ -44,6 +44,12 @@ import TabItem from '@theme/TabItem';
 
 `post` 用发布上的步骤 [`partition_key(..)`](../components/publishing/partition-key.md) 写入每条账簿条目。账簿条目落在其客户所在的分片上，所以账簿的读者也按顺序看到每个客户。这个步骤是 Kinesis 的设置，所以槽位要以 `Publisher<Options = KinesisPublishOptions>` 为约束才能提供它。
 
+### Kinesis 拒绝的客户 {/* #a-customer-kinesis-refuses */}
+
+分区键的长度是 1 到 256 个字符，超出这个范围的客户，其账簿条目每次发布都会被 Kinesis 拒绝。发布失败时，`post` 返回 [`retry`](../components/settlement/index.md)，挂载处给每个订单四次投递；之后订单转入 `customer-orders.unposted`。
+
+代价是顺序。在有上限的情况下，重试的订单会立即[作为副本重新发布](retries.md)到其分片的末尾，因此流中已有的、同一客户后来的订单仍排在它前面。几次投递之间同样没有间隔，账簿短暂的故障就可能用完全部四次。如果故障导致任何写入都被拒绝，副本和死信同样写不进去：此时原记录已经结算，订单因此丢失，运行时会记录一条警告。不设上限的 `retry()` 同样保不住顺序：这个订单保持未处理，检查点停在它之前，而同一客户后来的订单照常投递和处理。只有当分片的租约下一次被获取时，它才会[被重新读取](../components/settlement/index.md)，前提是存储能在重启之后保留检查点。
+
 <Tabs groupId="api">
 <TabItem value="macros" label="宏">
 

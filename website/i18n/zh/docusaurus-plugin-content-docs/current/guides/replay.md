@@ -66,7 +66,7 @@ import TabItem from '@theme/TabItem';
 
 ## 在处理器中 seek {/* #seek-from-a-handler */}
 
-同一个处理器在收到更新修订的记账时重建余额。[`Ctx<SeekHandle>`](../components/positions/seek.md) 把处理器所在订阅的 [`KinesisSeeker`](api:ruststream_kinesis::KinesisSeeker) 交给它。[`seek`](api:ruststream::Seeker::seek) 把订阅移到最旧的记录，处理器再读一遍每条记账。触发重建的那条记账也会回来，这一次投影会应用它。
+同一个处理器在收到更新修订的记账时重建余额。[`Ctx<SeekHandle>`](../components/positions/seek.md) 把处理器所在订阅的 [`KinesisSeeker`](api:ruststream_kinesis::KinesisSeeker) 交给它。[`seek`](api:ruststream::Seeker::seek) 把订阅移到最旧的记录，处理器再读一遍每条记账。触发重建的那条记账也会回来，这一次投影会应用它。只有 seek 成功后模型才会清空，因此 seek 失败时模型保持原样。
 
 seek 可以使用上面任何一种位置。针对整个流的位置，会移动本实例持有的每个分片。`Ctx<Position>` 保存投递自身的位置，即一个 `sequence` 位置：seek 到那里，会从这条记录开始重新读取该分片，不移动其他任何分片。这要求本实例持有该分片；seek 到另一个实例正在读取的分片或已读完的分片，会返回错误。
 
@@ -89,7 +89,7 @@ seek 可以使用上面任何一种位置。针对整个流的位置，会移动
 </TabItem>
 </Tabs>
 
-批处理器声明 [`KinesisBatchContext`](../components/context/batch-context.md)，而不是单次投递的上下文。它带有同样的 `SeekHandle` 键，但没有位置，因为一批跨越许多记录。需要某一条记录位置的处理器主体，读取它的 `kinesis-shard-id` 和 `kinesis-sequence-number` 消息头。
+批处理器先查看整批记账，然后才应用其中的内容。批处理器声明 [`KinesisBatchContext`](../components/context/batch-context.md)，而不是单次投递的上下文。它带有同样的 `SeekHandle` 键，但没有位置，因为一批跨越许多记录。需要某一条记录位置的处理器主体，读取它的 `kinesis-shard-id` 和 `kinesis-sequence-number` 消息头。
 
 ## 从某个时刻开始 {/* #start-from-a-moment */}
 

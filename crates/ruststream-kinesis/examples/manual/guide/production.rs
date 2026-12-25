@@ -2,8 +2,10 @@
 //! of the service's own, with a pinned behaviour version, a region and the credentials of a named
 //! profile, and it reads a stream its infrastructure owns.
 //!
+//! Running it takes an AWS account with that profile. Its tests drive the same app in process:
+//!
 //! ```text
-//! cargo run --example manual_guide_production --features testing -- run
+//! cargo test --example manual_guide_production --features testing
 //! ```
 
 use std::future::{Future, ready};

@@ -34,16 +34,28 @@ impl Envelope for TenantLine {
         headers: EnvelopeHeaders<'_>,
         payload: BytesMut,
     ) -> Result<Vec<u8>, EnvelopeError> {
-        let mut record = Vec::with_capacity(payload.len() + 32);
+        let mut tenant = None;
         for (name, value) in headers.iter() {
             if name != "tenant" {
                 return Err(EnvelopeError::unsupported_header(name));
             }
-            record.extend_from_slice(PREFIX);
-            record.extend_from_slice(value);
-            record.push(b'\n');
+            tenant = Some(value);
         }
+        let mut record = Vec::with_capacity(payload.len() + 32);
+        let written = tenant.map(|tenant| {
+            record.extend_from_slice(PREFIX);
+            record.extend_from_slice(tenant);
+            record.push(b'\n');
+            (tenant, record.len())
+        });
         record.extend_from_slice(&payload);
+        // A tenant with a line break, or a payload that begins like the line, would be read
+        // back as something else, so such a record is not written.
+        if Self::split(&record) != written {
+            return Err(EnvelopeError::Other(
+                "the record would not read back".into(),
+            ));
+        }
         Ok(record)
     }
 
@@ -92,10 +104,11 @@ struct Order {
 mod tests {
     use std::error::Error;
 
-    use ruststream::testing::TestApp;
+    use ruststream::testing::{InProcess, TestApp};
+    use ruststream::{HeaderMap, OutgoingMessage, Publisher};
     use ruststream_kinesis::prelude::*;
 
-    use super::{Order, app};
+    use super::{Order, TenantLine, app};
 
     /// A record exactly as the legacy producer writes it.
     #[derive(Outgoing, Serialized)]
@@ -133,6 +146,32 @@ mod tests {
             .with(&Order { id: 7 })
             .settled(HandlerOutcome::drop());
         tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_record_that_would_read_back_differently_is_refused() -> Result<(), Box<dyn Error>> {
+        let broker = KinesisBroker::new().envelope(TenantLine);
+        let publisher = broker.connect_in_process().await?.publisher();
+        for (tenant, payload, accepted) in [
+            (Some("acme"), &b"{}"[..], true),
+            (Some("acme"), b"tenant=other\n{}", true),
+            (None, b"tenant=other, no line break", true),
+            (Some("ac\nme"), b"{}", false),
+            (None, b"tenant=other\n{}", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(tenant) = tenant {
+                headers.insert("tenant", tenant);
+            }
+            let message = OutgoingMessage::new("orders", payload).with_headers(headers);
+            let sent = publisher.publish(message, None).await;
+            assert_eq!(
+                sent.is_ok(),
+                accepted,
+                "tenant {tenant:?}, payload {payload:?}"
+            );
+        }
         Ok(())
     }
 }

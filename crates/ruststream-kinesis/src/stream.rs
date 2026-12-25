@@ -527,8 +527,9 @@ where
     ///
     /// The copy keeps the record's partition key and lands on that key's shard, at the tip rather
     /// than in the place the original held, so a deferred record loses its position in the
-    /// stream's order. Where that order matters, declare no cap and let `HandlerOutcome::retry()` hold the
-    /// shard: the checkpoint stops at the record, and the shard is read again from it.
+    /// stream's order. `HandlerOutcome::retry()` with neither a cap nor a dead-letter stream does
+    /// not keep that order either: the checkpoint stops at the record, the records behind it are
+    /// still handled, and the shard is read again from it when its lease is next taken.
     ///
     /// `max_attempts(n)` counts the first delivery, and under it `HandlerOutcome::retry()` becomes
     /// a published copy as well, because only a copy carries the attempt count forward.

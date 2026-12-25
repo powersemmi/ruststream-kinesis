@@ -96,7 +96,8 @@ It keeps the record's partition key, so it lands on the shard of that key.
 It lands at the tip of that shard, though, after the records published while it waited.
 A refund that waits 30 seconds is therefore handled after the refunds of the same card that came later.
 
-Where the order of a key matters more than moving on, declare no cap and let `retry` hold the shard: the checkpoint stops at the record, and the shard is read again from it when its lease is next taken.
+A `retry` with neither a cap nor a dead-letter stream publishes no copy, and it does not keep the order of a key either: the checkpoint stops at the record, while the later records of the key are still delivered and handled.
+The shard is read again from the record when its lease is next taken.
 [`out_retry`](../components/settlement/out-retry.md) replaces the publisher the copies leave through, so a transform can stamp each copy on its way out.
 
 ## Testing the delay

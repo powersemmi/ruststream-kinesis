@@ -3,8 +3,8 @@
 //! in front of the shard's checkpoint.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_checkpoints --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! cargo run --example guide_checkpoints --features testing,ruststream/logging -- run
 //! ```
 
 use ruststream_kinesis::prelude::*;

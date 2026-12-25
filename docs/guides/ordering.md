@@ -55,6 +55,19 @@ Plain `workers(4)` runs four deliveries at once with no regard to keys, and two 
 The journal entry lands on the shard of its customer, so readers of the journal see each customer in order too.
 The step is a Kinesis setting, so the slot is bounded `Publisher<Options = KinesisPublishOptions>` to offer it.
 
+### A customer Kinesis refuses
+
+A partition key is 1 to 256 characters, so Kinesis refuses the journal entry of a customer that does not fit, every time.
+`post` answers a failed publish with [`retry`](../components/settlement/index.md), and the mount site gives an order four deliveries.
+After them it leaves for `customer-orders.unposted`.
+
+This costs order.
+Under the cap a retried order is [published again as a copy](retries.md) at once, at the tip of its shard, so the customer's later orders already in the stream are still ahead of it.
+The deliveries follow at once too, so a short outage of the journal can spend all four.
+An outage that refuses every write also refuses the copy and the dead letter: the original is already settled by then, so the order is lost and the runtime logs a warning.
+A `retry()` with no cap does not keep the order either: the order stays unhandled and the checkpoint stops in front of it, while the customer's later orders are still delivered and handled.
+It is [read again](../components/settlement/index.md) only when the shard's lease is next taken, given a store that keeps checkpoints across a restart.
+
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">
 

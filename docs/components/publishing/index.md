@@ -26,7 +26,8 @@ A call names it with the [`partition_key`](./partition-key.md) step, and a mount
 
 ## Example
 
-The handler replies with a confirmation through the default policy and hands a shipment to a slot that names the policy.
+The handler hands a shipment to a slot that names the policy, then replies with a confirmation through the default policy.
+An order whose shipment is refused is not confirmed: it is retried at once, and after four deliveries leaves for `orders.unshipped`.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

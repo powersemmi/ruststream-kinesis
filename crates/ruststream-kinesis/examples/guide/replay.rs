@@ -2,12 +2,13 @@
 //! review that starts at a moment, and handlers that move their own subscription.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example guide_replay --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! cargo run --example guide_replay --features testing,ruststream/logging -- run
 //! ```
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::slice;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,16 +34,25 @@ struct Projection {
 }
 
 impl Projection {
-    /// Applies `posting`, or clears the model and answers `false` when the posting belongs to a
-    /// newer revision, which the model has to be rebuilt for from the start of the log.
-    fn apply(&mut self, posting: &Posting) -> bool {
-        if posting.revision > self.revision {
-            self.revision = posting.revision;
-            self.balances.clear();
-            return false;
+    /// The revision the model has to be rebuilt for, when one of `postings` is newer than it.
+    fn newer_revision(&self, postings: &[Posting]) -> Option<u32> {
+        postings
+            .iter()
+            .map(|posting| posting.revision)
+            .filter(|revision| *revision > self.revision)
+            .max()
+    }
+
+    fn apply(&mut self, postings: &[Posting]) {
+        for posting in postings {
+            *self.balances.entry(posting.account.clone()).or_default() += posting.amount_cents;
         }
-        *self.balances.entry(posting.account.clone()).or_default() += posting.amount_cents;
-        true
+    }
+
+    /// Empties the model for `revision`, which the replay of the log then fills.
+    fn reset(&mut self, revision: u32) {
+        self.revision = revision;
+        self.balances.clear();
     }
 }
 
@@ -63,19 +73,26 @@ async fn project_balance(
     posting: &Posting,
     ctx: &mut Context<'_, KinesisContext, Projections>,
 ) -> HandlerOutcome {
-    let applied = ctx
-        .state()
-        .balances
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .apply(posting);
-    if applied {
+    let newer = {
+        let mut balances = ctx
+            .state()
+            .balances
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let posted = slice::from_ref(posting);
+        let newer = balances.newer_revision(posted);
+        if newer.is_none() {
+            balances.apply(posted);
+        }
+        newer
+    };
+    let Some(revision) = newer else {
         tracing::info!(posting.id, "balance updated");
         return HandlerOutcome::ack();
-    }
+    };
     tracing::info!(
         posting.id,
-        posting.revision,
+        revision,
         "new revision, rebuilding the balances"
     );
     if ctx
@@ -86,6 +103,12 @@ async fn project_balance(
     {
         return HandlerOutcome::retry();
     }
+    // Cleared only now: a seek that failed would leave a partial model that nothing rebuilds.
+    ctx.state()
+        .balances
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset(revision);
     HandlerOutcome::ack()
 }
 // --8<-- [end:balance]
@@ -96,19 +119,24 @@ async fn project_spend(
     postings: &[Posting],
     ctx: &mut Context<'_, KinesisBatchContext, Projections>,
 ) -> HandlerOutcome {
-    let applied = {
+    let newer = {
         let mut spend = ctx
             .state()
             .spend
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        postings.iter().all(|posting| spend.apply(posting))
+        // The whole batch is looked at before any of it is applied.
+        let newer = spend.newer_revision(postings);
+        if newer.is_none() {
+            spend.apply(postings);
+        }
+        newer
     };
-    if applied {
+    let Some(revision) = newer else {
         tracing::info!(postings = postings.len(), "card spend updated");
         return HandlerOutcome::ack();
-    }
-    tracing::info!("new revision, rebuilding the card spend");
+    };
+    tracing::info!(revision, "new revision, rebuilding the card spend");
     if ctx
         .context(SeekHandle)
         .seek(KinesisPosition::horizon())
@@ -117,6 +145,11 @@ async fn project_spend(
     {
         return HandlerOutcome::retry();
     }
+    ctx.state()
+        .spend
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset(revision);
     HandlerOutcome::ack()
 }
 // --8<-- [end:batch]
@@ -181,7 +214,43 @@ mod tests {
     use ruststream_kinesis::prelude::*;
     use serde::{Deserialize, Serialize};
 
-    use super::{Projections, app, service};
+    use super::{Posting, Projection, Projections, app, service};
+
+    fn posting(account: &str, amount_cents: i64, revision: u32) -> Posting {
+        Posting {
+            id: 1,
+            account: account.to_owned(),
+            amount_cents,
+            revision,
+        }
+    }
+
+    #[test]
+    fn a_newer_revision_is_reported_and_changes_nothing() {
+        let mut model = Projection::default();
+        model.apply(&[posting("acc-1", 100, 0), posting("acc-1", 50, 0)]);
+
+        let batch = [
+            posting("acc-1", 1, 0),
+            posting("acc-2", 1, 2),
+            posting("acc-2", 1, 1),
+        ];
+        assert_eq!(model.newer_revision(&batch), Some(2));
+        assert_eq!(model.newer_revision(&batch[..1]), None);
+        assert_eq!(model.balances.get("acc-1"), Some(&150));
+        assert_eq!(model.balances.get("acc-2"), None);
+    }
+
+    #[test]
+    fn a_reset_empties_the_model_for_its_revision() {
+        let mut model = Projection::default();
+        model.apply(&[posting("acc-1", 100, 0)]);
+
+        model.reset(2);
+
+        assert!(model.balances.is_empty());
+        assert_eq!(model.newer_revision(&[posting("acc-1", 1, 2)]), None);
+    }
 
     /// A posting as the ledger publishes it.
     #[derive(Serialize, Outgoing)]
