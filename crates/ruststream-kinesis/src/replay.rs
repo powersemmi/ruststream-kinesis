@@ -53,21 +53,23 @@ mod tests {
     use aws_smithy_http_client::test_util::infallible_client_fn;
     use aws_smithy_types::base64;
     use aws_smithy_types::body::SdkBody;
-    use futures::StreamExt;
     use futures::future::BoxFuture;
+    use futures::{FutureExt, StreamExt};
     use ruststream::{IncomingMessage, Seekable, Seeker, Settle, Subscriber};
     use serde_json::{Value, json};
     use tokio::runtime::Handle;
+    use tokio::task::JoinHandle;
     use tokio::time::{Instant, sleep, timeout};
 
     use crate::broker::Core;
     use crate::claim::ReadStreams;
     use crate::clients::{Overrides, RuntimeClients};
     use crate::envelope::NoOp;
+    use crate::error::KinesisError;
     use crate::lease::{LeaseError, LeaseKey, LeaseState, LeaseStore, MemoryLeaseStore, SHARD_END};
     use crate::message::KinesisPosition;
     use crate::stream::KinesisStream;
-    use crate::subscriber::KinesisSubscriber;
+    use crate::subscriber::{KinesisSeeker, KinesisSubscriber};
 
     /// One shard of a recorded stream: its id, its parents, whether it is closed, and its
     /// records' data.
@@ -727,6 +729,23 @@ mod tests {
         assert_eq!(seen, ["c1", "g1"]);
     }
 
+    /// The table holds a row of the expired parent that no read can attribute, as one an earlier
+    /// version wrote under the bare shard id. Nobody will ever mend it, and the child has its own
+    /// row to go on from.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_of_an_expired_parent_whose_row_cannot_be_read_is_still_read() {
+        let row = Arc::new(MemoryLeaseStore::default());
+        left(&row, "c", Some("0")).await;
+        let store = Arc::new(Refusing {
+            unreadable: Some("p"),
+            ..Refusing::over(row)
+        });
+
+        let seen = tailed(PARENT_EXPIRED, Listing::Whole, Duration::ZERO, store).await;
+
+        assert_eq!(seen, ["c1"]);
+    }
+
     /// `a` is read here, `p` by another instance, and `c`, a child of `p`, waits here for it. `c`
     /// holds `c-old`, and `c-new` once `published` says so.
     fn waiting_child(published: bool, request: &http::Request<SdkBody>) -> http::Response<SdkBody> {
@@ -969,6 +988,43 @@ mod tests {
         assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
     }
 
+    /// The service refuses the shard's first iterator, so the start position finds no reader to
+    /// move: the shard's next reader opens there, not at the checkpoint of the earlier run.
+    #[tokio::test(start_paused = true)]
+    async fn a_shard_whose_first_iterator_is_refused_opens_at_the_position() {
+        let refused = AtomicBool::new(false);
+        let subscriber = opened(&run_before().await, move |request| {
+            let target = request.headers()["x-amz-target"]
+                .to_str()
+                .expect("a target is text");
+            if target.ends_with("GetShardIterator") && !refused.swap(true, Ordering::Relaxed) {
+                return json_response(400, &json!({ "__type": "InvalidArgumentException" }));
+            }
+            four_records(&request, |_| None)
+        })
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    /// The first listing fails, so the start position finds no reader at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_position_outlives_a_failed_first_listing() {
+        let refused = AtomicBool::new(false);
+        let subscriber = opened(&run_before().await, move |request| {
+            let target = request.headers()["x-amz-target"]
+                .to_str()
+                .expect("a target is text");
+            if target.ends_with("ListShards") && !refused.swap(true, Ordering::Relaxed) {
+                return json_response(400, &json!({ "__type": "InvalidArgumentException" }));
+            }
+            four_records(&request, |_| None)
+        })
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
     /// Longer than the reader retries for, so it gives up and the shard gets another one.
     const OUTAGE: Duration = Duration::from_secs(15);
 
@@ -1051,8 +1107,10 @@ mod tests {
             }
             if target.ends_with("GetShardIterator") {
                 let id = body["ShardId"].as_str().expect("a shard id");
-                let after = body["StartingSequenceNumber"].as_str();
-                let read = after.map_or(0, |sequence| sequence.parse().expect("a number"));
+                let sequence = body["StartingSequenceNumber"].as_str();
+                let named: usize = sequence.map_or(0, |named| named.parse().expect("a number"));
+                let at = body["ShardIteratorType"] == "AT_SEQUENCE_NUMBER";
+                let read = named - usize::from(at);
                 let iterator = format!("{id}:{read}");
                 return json_response(200, &json!({ "ShardIterator": iterator }));
             }
@@ -1133,6 +1191,14 @@ mod tests {
         unwritten: AtomicUsize,
         /// The checkpoint writes answered for a shard other than `p`, refused ones included.
         writes: AtomicUsize,
+        /// How long a take of this shard waits for the store.
+        slow_take: Option<(&'static str, Duration)>,
+        /// The first record of a reading of any shard but this one takes half a minute to record.
+        prompt: Option<&'static str>,
+        /// How often the row of the shard `root` was read.
+        root_reads: AtomicUsize,
+        /// Every read of this shard's row fails.
+        unreadable: Option<&'static str>,
     }
 
     impl Refusing {
@@ -1145,6 +1211,10 @@ mod tests {
                 held: AtomicUsize::new(0),
                 unwritten: AtomicUsize::new(0),
                 writes: AtomicUsize::new(0),
+                slow_take: None,
+                prompt: None,
+                root_reads: AtomicUsize::new(0),
+                unreadable: None,
             }
         }
     }
@@ -1159,6 +1229,14 @@ mod tests {
             if key.shard() == "p" && self.held.load(Ordering::Relaxed) > 0 {
                 self.held.fetch_sub(1, Ordering::Relaxed);
                 return Box::pin(async { Ok(false) });
+            }
+            if let Some((shard, wait)) = self.slow_take
+                && shard == key.shard()
+            {
+                return Box::pin(async move {
+                    sleep(wait).await;
+                    self.store.acquire(key, owner, ttl).await
+                });
             }
             self.store.acquire(key, owner, ttl)
         }
@@ -1202,13 +1280,29 @@ mod tests {
             owner: &'a str,
             sequence: &'a str,
         ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+            if self.prompt.is_some_and(|prompt| prompt != key.shard()) {
+                return Box::pin(async move {
+                    sleep(Duration::from_secs(30)).await;
+                    self.store.record_opened_at(key, owner, sequence).await
+                });
+            }
             if !self.refused.swap(true, Ordering::Relaxed) {
-                return Box::pin(async { Ok(false) });
+                // Slow to answer, so a test may seek meanwhile.
+                return Box::pin(async {
+                    sleep(Duration::from_secs(1)).await;
+                    Ok(false)
+                });
             }
             self.store.record_opened_at(key, owner, sequence)
         }
 
         fn read<'a>(&'a self, key: &'a LeaseKey) -> BoxFuture<'a, Result<LeaseState, LeaseError>> {
+            if key.shard() == "root" {
+                self.root_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.unreadable == Some(key.shard()) {
+                return Box::pin(async { Err("the row cannot be read".into()) });
+            }
             self.store.read(key)
         }
 
@@ -1228,6 +1322,23 @@ mod tests {
             ..Refusing::over(run_before().await)
         });
         let subscriber = opened(&store, |request| four_records(&request, |_| None)).await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    /// The lease is lost with a seek still waiting for the reader: the shard's next reader takes the
+    /// position up, since the seek has returned without an error.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_the_reader_stopped_before_taking_is_left_to_the_next_reader() {
+        let store = Arc::new(Refusing {
+            refused: AtomicBool::new(false),
+            ..Refusing::over(run_before().await)
+        });
+        let subscriber = opened(&store, |request| four_records(&request, |_| None)).await;
+        let last = KinesisPosition::sequence("s", "4");
+        subscriber.seeker().seek(last).await.expect("granted");
+        // The reader has read the last record and waits for the store.
+        sleep(Duration::from_millis(500)).await;
 
         assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
     }
@@ -1439,8 +1550,7 @@ mod tests {
 
     /// A waiting child was sought to the tip, and a look past it fails. The iterator is still
     /// good, so the child does not fall back to the backlog the seek left behind.
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_look_past_the_tip_keeps_the_tip() {
+    async fn delivered_past_a_failed_look(status: u16, error: &'static str) -> Vec<String> {
         let store = Arc::new(MemoryLeaseStore::default());
         left(&store, "p", None).await;
         let parent = LeaseKey::new("orders", "p");
@@ -1454,7 +1564,7 @@ mod tests {
         let mut subscriber = opened(&store, move |request| {
             let body = String::from_utf8_lossy(request.body().bytes().expect("a JSON request"));
             if fails.load(Ordering::Relaxed) && body.contains("c@") {
-                return json_response(500, &json!({ "__type": "InternalFailureException" }));
+                return json_response(status, &json!({ "__type": error }));
             }
             waiting_child(service.load(Ordering::Relaxed), &request)
         })
@@ -1481,6 +1591,399 @@ mod tests {
             seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
             delivery.ack().await.expect("the checkpoint is written");
         }
-        assert_eq!(seen, ["c-new"]);
+        seen
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_look_past_the_tip_keeps_the_tip() {
+        for (status, error) in [
+            (500, "InternalFailureException"),
+            (503, "ServiceUnavailable"),
+            (400, "ProvisionedThroughputExceededException"),
+            (400, "KMSThrottlingException"),
+        ] {
+            let seen = delivered_past_a_failed_look(status, error).await;
+
+            assert_eq!(seen, ["c-new"], "{error}");
+        }
+    }
+
+    /// Refuses the first listing, so the start position finds no reader.
+    fn first_listing_refused(
+        service: impl Fn(http::Request<SdkBody>) -> http::Response<SdkBody> + Send + Sync + 'static,
+    ) -> impl Fn(http::Request<SdkBody>) -> http::Response<SdkBody> + Send + Sync + 'static {
+        let refused = AtomicBool::new(false);
+        move |request| {
+            let target = request.headers()["x-amz-target"]
+                .to_str()
+                .expect("a target is text");
+            if target.ends_with("ListShards") && !refused.swap(true, Ordering::Relaxed) {
+                return json_response(400, &json!({ "__type": "InvalidArgumentException" }));
+            }
+            service(request)
+        }
+    }
+
+    /// The position reaches a shard once. A child that opened there and has settled a record goes
+    /// on from its checkpoint when its reader gives up.
+    #[tokio::test(start_paused = true)]
+    async fn a_position_given_after_a_failed_listing_reaches_a_waiting_child_once() {
+        let store = Arc::new(Refusing::over(Arc::new(MemoryLeaseStore::default())));
+        let (writes, began) = (Arc::clone(&store), OnceLock::new());
+        let service = parent_and_child(move |id, read| {
+            if id != "c" || read != 1 {
+                return None;
+            }
+            if writes.writes.load(Ordering::Relaxed) < 1 {
+                return Some("ProvisionedThroughputExceededException");
+            }
+            (began.get_or_init(Instant::now).elapsed() < OUTAGE)
+                .then_some("InvalidArgumentException")
+        });
+        let subscriber = opened(&store, first_listing_refused(service)).await;
+
+        assert_eq!(rebuilt(subscriber).await, ["p1", "c1", "c2"]);
+    }
+
+    /// The position is for the shards this instance takes at its opening: one another instance held
+    /// then goes on from the checkpoint that instance left.
+    #[tokio::test(start_paused = true)]
+    async fn a_position_given_after_a_failed_listing_leaves_a_shard_read_elsewhere() {
+        let store = Arc::new(MemoryLeaseStore::default());
+        left(&store, "s", None).await;
+        let service = first_listing_refused(|request| four_records(&request, |_| None));
+        let subscriber = opened(&store, service).await;
+        let other = Arc::clone(&store);
+        tokio::spawn(async move {
+            sleep(Duration::from_secs(15)).await;
+            left(&other, "s", Some("3")).await;
+        });
+
+        assert_eq!(rebuilt(subscriber).await, ["4"]);
+    }
+
+    /// A finished shard is read again from a timestamp, and its reader loses the lease with a seek
+    /// to the horizon still waiting for it: the next reader opens where the later seek said.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_seek_wins_over_where_a_finished_shard_was_read_again_from() {
+        let row = Arc::new(MemoryLeaseStore::default());
+        left(&row, "s", Some(SHARD_END)).await;
+        let store = Arc::new(Refusing {
+            refused: AtomicBool::new(false),
+            ..Refusing::over(row)
+        });
+        let mut subscriber = opened(&store, |request| {
+            if String::from_utf8_lossy(request.body().bytes().expect("a JSON request"))
+                .contains("AT_TIMESTAMP")
+            {
+                return json_response(200, &json!({ "ShardIterator": "2" }));
+            }
+            four_records(&request, |_| None)
+        })
+        .await;
+        let seeker = subscriber.seeker();
+        let later = seeker.seek(KinesisPosition::timestamp(1_000)).await;
+        later.expect("the timestamp is granted");
+        {
+            let mut stream = std::pin::pin!(subscriber.stream());
+            // The reader has read a record and waits for the store.
+            let early = timeout(Duration::from_millis(500), stream.next()).await;
+            assert!(early.is_err(), "nothing is handed out yet");
+        }
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    /// The children of `p` are taken for the position one by one. The store is slow over the
+    /// second, and the first loses its lease meanwhile: its next reader still opens at the
+    /// position, not at the checkpoint of an earlier run.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_that_lost_its_lease_while_its_siblings_were_taken_keeps_the_position() {
+        const SPLIT: &[Recorded] = &[
+            shard("p", &[], true, &["p1"]),
+            shard("c", &["p"], false, &["c1"]),
+            shard("d", &["p"], false, &["d1"]),
+        ];
+        let row = Arc::new(MemoryLeaseStore::default());
+        // Read in part, so its children wait and are taken once the position is known.
+        left(&row, "p", Some("0")).await;
+        left(&row, "c", Some("1")).await;
+        let store = Arc::new(Refusing {
+            renewal: AtomicBool::new(true),
+            slow_take: Some(("d", Duration::from_secs(5))),
+            ..Refusing::over(row)
+        });
+        let asked = Asked::default();
+        let log = Arc::clone(&asked);
+        let subscriber = opened(&store, move |request| {
+            let body: Value =
+                serde_json::from_slice(request.body().bytes().expect("a JSON request"))
+                    .expect("a request is JSON");
+            if let (Some("c"), Some(kind)) =
+                (body["ShardId"].as_str(), body["ShardIteratorType"].as_str())
+            {
+                log.lock().expect("the log").push(kind.to_owned());
+            }
+            answer(SPLIT, None, false, &request)
+        })
+        .await;
+
+        rebuilt(subscriber).await;
+
+        assert_eq!(*asked.lock().expect("the log"), ["TRIM_HORIZON"]);
+    }
+
+    /// A seek of the whole stream waits for slow readers, and the reader of `s` stops without an
+    /// answer meanwhile: the next reader of `s`, which starts before the slow ones answer, opens at
+    /// the position.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_shard_does_not_keep_the_position_from_the_next_reader_of_another() {
+        // Several slow ones: the seek takes the shards in no fixed order.
+        const SLOW: [&str; 7] = ["b1", "b2", "b3", "b4", "b5", "b6", "b7"];
+        let store = Arc::new(Refusing {
+            refused: AtomicBool::new(false),
+            prompt: Some("s"),
+            ..Refusing::over(run_before().await)
+        });
+        let mut subscriber = opened(&store, |request| {
+            let body = String::from_utf8_lossy(request.body().bytes().expect("a JSON request"));
+            if body.contains("StreamName") && !body.contains("ShardId") {
+                let open: Vec<Value> = SLOW
+                    .into_iter()
+                    .chain(["s"])
+                    .map(|id| listed(&shard(id, &[], false, &[]), false))
+                    .collect();
+                return json_response(200, &json!({ "Shards": open }));
+            }
+            // A slow shard holds one record, wherever it is opened.
+            if body.contains(r#""ShardId":"b"#) {
+                return json_response(200, &json!({ "ShardIterator": "slow" }));
+            }
+            if body.contains("slow") {
+                let record = json!({ "SequenceNumber": "1", "Data": "Yg==", "PartitionKey": "k" });
+                let records = json!({ "Records": [record], "NextShardIterator": "read" });
+                return json_response(200, &records);
+            }
+            if body.contains(r#""read""#) {
+                let none = json!({ "Records": [], "NextShardIterator": "read" });
+                return json_response(200, &none);
+            }
+            four_records(&request, |_| None)
+        })
+        .await;
+        let last = KinesisPosition::sequence("s", "4");
+        subscriber.seeker().seek(last).await.expect("granted");
+        {
+            let mut stream = std::pin::pin!(subscriber.stream());
+            // Every reader has read a record and waits for the store.
+            let early = timeout(Duration::from_millis(500), stream.next()).await;
+            assert!(early.is_err(), "nothing is handed out yet");
+        }
+
+        let mut seen = rebuilt(subscriber).await;
+
+        seen.retain(|data| data != "b");
+        assert_eq!(seen, ["1", "2", "3", "4"]);
+    }
+
+    /// A reader gives up with records still queued, and a seek reaches the shard's next reader:
+    /// what the first one read is stale too. Its queue is dropped, and an acknowledgement of what
+    /// it had handed out does not checkpoint past the sought position.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_drops_what_the_reader_before_the_live_one_read() {
+        let store = Arc::new(MemoryLeaseStore::default());
+        let began = OnceLock::new();
+        let mut subscriber = opened(&store, move |request| {
+            four_records(&request, |read| {
+                (read == 3 && began.get_or_init(Instant::now).elapsed() < OUTAGE)
+                    .then_some("InvalidArgumentException")
+            })
+        })
+        .await;
+        let seeker = subscriber.seeker();
+        let start = seeker.seek(KinesisPosition::horizon()).await;
+        start.expect("the horizon is granted");
+        let mut stream = std::pin::pin!(subscriber.stream());
+        // Past the errors of the reads made before the seek.
+        let held = loop {
+            if let Ok(delivery) = stream.next().await.expect("open") {
+                break delivery;
+            }
+        };
+        assert_eq!(held.payload(), b"1");
+        // The first reader has given up by then, and the next one reads.
+        sleep(Duration::from_secs(40)).await;
+
+        let last = seeker.seek(KinesisPosition::sequence("s", "4")).await;
+        last.expect("the position is granted");
+        held.ack().await.expect("a stale record settles");
+        let row = store.read(&LeaseKey::new("orders", "s")).await;
+        assert_eq!(row.expect("the store answers").checkpoint, None);
+
+        let mut seen = Vec::new();
+        while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
+            let Ok(delivery) = delivery else { continue };
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            delivery.ack().await.expect("the checkpoint is written");
+        }
+        assert_eq!(seen, ["4"]);
+    }
+
+    /// A seek arrives during the last read a reader makes before it gives up, so the position is
+    /// left to the shard's next reader: what the first one read is stale there as well.
+    #[tokio::test(start_paused = true)]
+    async fn a_position_left_to_the_next_reader_drops_what_the_one_before_read() {
+        type Sought = BoxFuture<'static, Result<(), KinesisError>>;
+        let store = Arc::new(MemoryLeaseStore::default());
+        let seeker: Arc<OnceLock<KinesisSeeker>> = Arc::default();
+        let sought: Arc<OnceLock<JoinHandle<Result<(), KinesisError>>>> = Arc::default();
+        let (sends, left) = (Arc::clone(&seeker), Arc::clone(&sought));
+        let failures = AtomicUsize::new(0);
+        let mut subscriber = opened(&store, move |request| {
+            four_records(&request, |read| {
+                // The reads made before the seeker is there do not fail.
+                let seeker = sends.get().filter(|_| read == 3)?.clone();
+                let failed = failures.fetch_add(1, Ordering::Relaxed);
+                if failed == 10 {
+                    let mut seek: Sought =
+                        Box::pin(async move { seeker.seek(KinesisPosition::horizon()).await });
+                    // Polled once, it has sent its command to the reader.
+                    assert!((&mut seek).now_or_never().is_none());
+                    assert!(left.set(tokio::spawn(seek)).is_ok(), "one seek is left");
+                }
+                (failed <= 10).then_some("InvalidArgumentException")
+            })
+        })
+        .await;
+        assert!(seeker.set(subscriber.seeker()).is_ok(), "set once");
+        let start = subscriber.seeker().seek(KinesisPosition::horizon()).await;
+        start.expect("the horizon is granted");
+        let mut stream = std::pin::pin!(subscriber.stream());
+        let held = stream.next().await.expect("open").expect("a delivery");
+        assert_eq!(held.payload(), b"1");
+        // The first reader gives up on the way, and the next one reads.
+        sleep(Duration::from_secs(40)).await;
+        let answered = sought.get().is_some_and(JoinHandle::is_finished);
+        assert!(answered, "the reader gave up with the seek waiting");
+        held.ack().await.expect("a stale record settles");
+        let row = store.read(&LeaseKey::new("orders", "s")).await;
+        assert_eq!(row.expect("the store answers").checkpoint, None);
+
+        let mut seen = Vec::new();
+        while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
+            let Ok(delivery) = delivery else { continue };
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            delivery.ack().await.expect("the checkpoint is written");
+        }
+        assert_eq!(seen, ["1", "2", "3", "4"]);
+    }
+
+    /// A stream that scales up and down again closes a split and a merge each time. A first start
+    /// at the tip follows the closed parents of every shard, and two ways lead to each merge.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_at_the_tip_looks_at_an_ancestor_once_per_shard() {
+        const ROUNDS: usize = 8;
+        let store = Arc::new(Refusing::over(Arc::new(MemoryLeaseStore::default())));
+        let named = |id: &str, parents: &[&str], closed: bool| {
+            let mut named = listed(&shard("", &[], closed, &[]), closed);
+            named["ShardId"] = id.into();
+            for (field, parent) in ["ParentShardId", "AdjacentParentShardId"]
+                .iter()
+                .zip(parents)
+            {
+                named[*field] = (*parent).into();
+            }
+            named
+        };
+        let mut shards = vec![named("root", &[], true)];
+        let mut last = "root".to_owned();
+        for round in 0..ROUNDS {
+            let (low, high) = (format!("low{round}"), format!("high{round}"));
+            shards.push(named(&low, &[&last], true));
+            shards.push(named(&high, &[&last], true));
+            last = format!("merged{round}");
+            shards.push(named(&last, &[&low, &high], round + 1 < ROUNDS));
+        }
+        let count = shards.len();
+        let listing = json!({ "Shards": shards });
+        let _subscriber = opened(&store, move |request| {
+            let target = request.headers()["x-amz-target"]
+                .to_str()
+                .expect("a target is text");
+            if target.ends_with("ListShards") {
+                json_response(200, &listing)
+            } else {
+                json_response(200, &json!({ "ShardIterator": "tip" }))
+            }
+        })
+        .await;
+
+        // Once for each shard that descends from it, and twice for its own reader.
+        let reads = store.root_reads.load(Ordering::Relaxed);
+        assert!(reads <= count + 1, "{reads} reads for {count} shards");
+    }
+
+    /// A waiting child loses its lease, and another instance reads it on before it comes back: it
+    /// goes on from the checkpoint that instance left, not from the position again.
+    #[tokio::test(start_paused = true)]
+    async fn a_position_left_to_the_next_reader_gives_way_to_another_instances_progress() {
+        let row = Arc::new(MemoryLeaseStore::default());
+        // The other instance reads the parent, so the child waits here.
+        handed_out(&row).await;
+        left(&row, "p", None).await;
+        let store = Arc::new(Refusing {
+            renewal: AtomicBool::new(true),
+            ..Refusing::over(Arc::clone(&row))
+        });
+        let subscriber = opened(&store, parent_and_child(|_, _| None)).await;
+        tokio::spawn(async move {
+            // The child has lost its lease by now, and the next listing is still to come.
+            sleep(Duration::from_secs(5)).await;
+            let child = LeaseKey::new("orders", "c");
+            row.release(&child, "instance-a").await.expect("release");
+            left(&row, "c", None).await;
+            left(&row, "p", Some(SHARD_END)).await;
+            sleep(Duration::from_secs(10)).await;
+            left(&row, "c", Some("1")).await;
+        });
+
+        assert_eq!(rebuilt(subscriber).await, ["c2"]);
+    }
+
+    /// A child waiting for its parent is sought to a record behind the checkpoint of an earlier
+    /// run, and loses its lease before its turn: the seek was granted, so the shard's next reader
+    /// opens at the record.
+    #[tokio::test(start_paused = true)]
+    async fn a_sequence_sought_by_a_waiting_child_outlives_its_lease() {
+        let row = Arc::new(MemoryLeaseStore::default());
+        handed_out(&row).await;
+        left(&row, "p", None).await;
+        left(&row, "c", Some("1")).await;
+        let store = Arc::new(Refusing::over(Arc::clone(&row)));
+        let mut subscriber = opened(&store, parent_and_child(|_, _| None)).await;
+        let seeker = subscriber.seeker();
+        let horizon = seeker.seek(KinesisPosition::horizon()).await;
+        horizon.expect("the horizon is granted");
+        let mut stream = std::pin::pin!(subscriber.stream());
+        // The child is taken once the stream is polled, and waits.
+        let early = timeout(Duration::from_secs(1), stream.next()).await;
+        assert!(early.is_err(), "the parent is read elsewhere");
+
+        let tip = seeker.seek(KinesisPosition::latest()).await;
+        tip.expect("the tip is granted");
+        let first = seeker.seek(KinesisPosition::sequence("c", "1")).await;
+        first.expect("the record is granted");
+        store.renewal.store(true, Ordering::Relaxed);
+        sleep(Duration::from_secs(5)).await;
+        assert!(!store.renewal.load(Ordering::Relaxed), "the lease is lost");
+        left(&row, "p", Some(SHARD_END)).await;
+
+        let mut seen = Vec::new();
+        while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
+            let delivery = delivery.expect("a delivery");
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            delivery.ack().await.expect("the checkpoint is written");
+        }
+        assert_eq!(seen, ["c1", "c2"]);
     }
 }

@@ -135,10 +135,14 @@ impl<'a> Seeks<'a> {
             // Throttled, failed inside the service, or never answered: the iterator is still good,
             // and once it expires the service says so.
             Err(err)
-                if err.as_service_error().is_none_or(|err| {
-                    err.is_provisioned_throughput_exceeded_exception()
-                        || err.is_internal_failure_exception()
-                }) =>
+                if err
+                    .raw_response()
+                    .is_some_and(|response| response.status().is_server_error())
+                    || err.as_service_error().is_none_or(|err| {
+                        err.is_provisioned_throughput_exceeded_exception()
+                            || err.is_kms_throttling_exception()
+                            || err.is_internal_failure_exception()
+                    }) =>
             {
                 PastTip::Quiet(iterator)
             }
