@@ -93,7 +93,7 @@ async fn provision(client: &aws_sdk_kinesis::Client, stream: &str, shards: i32) 
 ///
 /// Waits until the stream holds `expected` of them, so the position a test names is the service's
 /// own answer rather than the test's clock.
-async fn arrival_millis(
+pub(crate) async fn arrival_millis(
     client: &aws_sdk_kinesis::Client,
     stream: &str,
     expected: usize,
@@ -154,7 +154,7 @@ async fn arrival_millis(
 /// The stack's `AtTimestamp` iterator compares whole seconds, so two records published inside one
 /// second cannot be told apart by an instant. The wait is part of the fixture rather than
 /// synchronisation: it is what gives the position something to cut between.
-async fn past_the_second_of(millis: i64) {
+pub(crate) async fn past_the_second_of(millis: i64) {
     let next_second = (millis / 1000 + 1) * 1000;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

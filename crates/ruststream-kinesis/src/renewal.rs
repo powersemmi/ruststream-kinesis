@@ -62,6 +62,11 @@ impl<'a> LeaseKeeper<'a> {
         }
     }
 
+    /// The store the lease lives in.
+    pub(crate) const fn store(&self) -> &'a dyn LeaseStore {
+        self.store
+    }
+
     /// Renews the lease once the cadence asks for it.
     ///
     /// # Errors

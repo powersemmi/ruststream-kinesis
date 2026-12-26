@@ -7,6 +7,7 @@
 //! wait for a closed shard to drain included: the handler that seeks is often the one the reader
 //! is waiting for.
 
+use std::error::Error;
 use std::future;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -95,12 +96,17 @@ impl<'a> Seeks<'a> {
             },
             Err(err) => sdk_err(&err),
         };
-        let _ = seek.done.send(Err(KinesisError::Read {
-            stream: stream.to_owned(),
-            shard: shard.to_owned(),
-            source,
-        }));
+        self.refuse(seek, source);
         None
+    }
+
+    /// Answers `seek` with an error that names the shard; the reading is as it was.
+    pub(crate) fn refuse(&self, seek: ShardSeek, source: impl Into<Box<dyn Error + Send + Sync>>) {
+        let _ = seek.done.send(Err(KinesisError::Read {
+            stream: self.lease.stream().to_owned(),
+            shard: self.lease.shard().to_owned(),
+            source: source.into(),
+        }));
     }
 
     /// Sends `item` once the channel has room, serving seeks while it waits.
