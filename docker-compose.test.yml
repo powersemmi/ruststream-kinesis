@@ -12,6 +12,10 @@ services:
       EAGER_SERVICE_LOADING: 1
       # The mock injects 500ms of artificial latency per call by default.
       KINESIS_LATENCY: 0
+      # The tests' streams stay on the stand until it goes down, and one run of the examples and
+      # the suite opens more than the default of 100 shards. The value is an integer: the mock
+      # behind this image does not start on `Infinity`.
+      KINESIS_SHARD_LIMIT: 1000
     healthcheck:
       # "running" in the health report is not ready yet: each backend starts on the first request
       # it serves, which takes over a second for Kinesis. The check makes one request to each, so
