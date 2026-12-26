@@ -47,6 +47,8 @@ const QUIET: Duration = Duration::from_secs(2);
 /// How long the lease of an instance that died stays live before another may take it. Short, so
 /// the takeover lands on the coordinator's next pass rather than one after it.
 const DEAD_LEASE: Duration = Duration::from_secs(2);
+/// Longer than the ten seconds between two listings of the shards.
+const PAST_A_LISTING: Duration = Duration::from_secs(12);
 
 /// The stack's endpoint, or `None` to skip the live checks below. Under `RUSTSTREAM_REQUIRE_LIVE`
 /// a missing endpoint is a failure instead, so a job that started a stack cannot report `ok`
@@ -403,6 +405,119 @@ async fn a_split_hands_the_stream_to_the_children_once_the_parent_is_consumed() 
     );
 
     connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// A service that reads at the tip and splits its stream before the first record settled: the
+/// parent has no checkpoint yet, and the children still wait for it. What is published to them
+/// meanwhile arrives after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_split_with_a_record_unsettled_keeps_order_and_loses_nothing_at_the_tip() {
+    let Some(endpoint) = test_endpoint() else {
+        return;
+    };
+    let client = observer(&endpoint).await;
+    let connected = connect(&endpoint).await;
+    let stream_name = unique("split-unsettled");
+
+    let mut subscriber = source(&stream_name)
+        .create_if_missing(1)
+        .subscribe(&connected)
+        .await
+        .expect("subscription opens");
+    let publisher = connected.publisher();
+    publish_keyed(&publisher, &stream_name, "parent", "before-0").await;
+    publish_keyed(&publisher, &stream_name, "parent", "before-1").await;
+
+    let mut stream = pin!(subscriber.stream());
+    let first = tokio::time::timeout(RECV_TIMEOUT, stream.next())
+        .await
+        .expect("delivery arrives")
+        .expect("stream is open")
+        .expect("delivery is ok");
+    let parent = first
+        .headers()
+        .get_str(SHARD_HEADER)
+        .expect("every delivery names its shard")
+        .to_owned();
+    split_in_half(&client, &stream_name, &parent).await;
+    publish_keyed(&publisher, &stream_name, "spread-0", "after-0").await;
+    publish_keyed(&publisher, &stream_name, "spread-1", "after-1").await;
+
+    // A slow handler: nothing settles until the coordinator has listed the children.
+    let mut held = vec![first];
+    while let Ok(next) = tokio::time::timeout(PAST_A_LISTING, stream.next()).await {
+        held.push(next.expect("stream is open").expect("delivery is ok"));
+    }
+    let mut seen = Vec::new();
+    for message in held {
+        seen.push(String::from_utf8_lossy(message.payload()).into_owned());
+        message.ack().await.expect("ack succeeds");
+    }
+    assert_eq!(seen, ["before-0", "before-1"], "the children wait");
+
+    seen.clear();
+    for _ in 0..2 {
+        seen.push(next_payload(&mut stream).await);
+    }
+    seen.sort();
+    assert_eq!(seen, ["after-0", "after-1"]);
+
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// The same split of a shard that never got a record, listed before its reader has seen it end:
+/// what is published to the children meanwhile is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_split_of_a_quiet_shard_loses_nothing_at_the_tip() {
+    let Some(endpoint) = test_endpoint() else {
+        return;
+    };
+    let client = observer(&endpoint).await;
+    let connected = connect(&endpoint).await;
+    let stream_name = unique("split-quiet");
+
+    // The pause between reads is longer than the pause between listings, so the listing that
+    // shows the children comes first.
+    let mut subscriber = source(&stream_name)
+        .poll_interval(PAST_A_LISTING * 2)
+        .create_if_missing(1)
+        .subscribe(&connected)
+        .await
+        .expect("subscription opens");
+    let publisher = connected.publisher();
+    let parent = shards_of(&client, &stream_name).await[0]
+        .shard_id()
+        .to_owned();
+    let mut stream = pin!(subscriber.stream());
+
+    split_in_half(&client, &stream_name, &parent).await;
+    publish_keyed(&publisher, &stream_name, "spread-0", "after-0").await;
+    publish_keyed(&publisher, &stream_name, "spread-1", "after-1").await;
+
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        seen.push(next_payload(&mut stream).await);
+    }
+    seen.sort();
+    assert_eq!(seen, ["after-0", "after-1"]);
+
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// The next delivery's payload, settled.
+async fn next_payload<S, M>(stream: &mut S) -> String
+where
+    S: futures::Stream<Item = Result<M, ruststream_kinesis::KinesisError>> + Unpin,
+    M: IncomingMessage + Settle,
+{
+    let message = tokio::time::timeout(RECV_TIMEOUT, stream.next())
+        .await
+        .expect("delivery arrives")
+        .expect("stream is open")
+        .expect("delivery is ok");
+    let payload = String::from_utf8_lossy(message.payload()).into_owned();
+    message.ack().await.expect("ack succeeds");
+    payload
 }
 
 /// One instance reads a shard at a time. Two subscriptions over one stream, sharing the lease

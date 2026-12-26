@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use aws_sdk_kinesis::operation::get_records::GetRecordsError;
 use aws_sdk_kinesis::types::Shard;
@@ -91,8 +91,10 @@ pub(crate) struct SeekState {
     /// all that its lease row says.
     replaying: Mutex<HashSet<String>>,
     /// The parents the latest listing names and no longer holds: retention removed them, so
-    /// nobody will read them to their end.
+    /// only a reader still live here has anything of theirs to hand out.
     trimmed: Mutex<HashSet<String>>,
+    /// The shards the subscription's first listing held closed, each with the parents it names.
+    closed_at_open: OnceLock<HashMap<String, Vec<String>>>,
     /// The shards that waited for their turn and have yet to open at the start position.
     unopened: Mutex<HashSet<String>>,
     /// Told of every shard read to its end, which is what a waiting child waits for.
@@ -111,6 +113,7 @@ impl SeekState {
             released: watch::Sender::new(false),
             replaying: Mutex::default(),
             trimmed: Mutex::default(),
+            closed_at_open: OnceLock::new(),
             unopened: Mutex::default(),
             ends: watch::Sender::new(()),
         }
@@ -184,15 +187,30 @@ impl SeekState {
         Self::lock(&self.replaying).contains(shard)
     }
 
-    /// Takes a successful listing: a parent gone from it is waited for only while its reader
-    /// here is live. A waiting child sees it at its next look.
+    /// Takes a successful listing: a parent gone from it and not read to its end is waited for
+    /// only while its reader here is live. A waiting child sees it at its next look.
     fn listed(&self, shards: &[Shard], by_id: &HashMap<&str, &Shard>) {
+        self.closed_at_open.get_or_init(|| {
+            shards
+                .iter()
+                .filter(|shard| is_closed(shard))
+                .map(|shard| (shard.shard_id().to_owned(), named_parents(shard)))
+                .collect()
+        });
         *Self::lock(&self.trimmed) = shards
             .iter()
             .flat_map(parent_ids)
             .filter(|parent| !by_id.contains_key(parent))
             .map(str::to_owned)
             .collect();
+    }
+
+    /// The parents of `shard`, if the subscription's first listing held it closed.
+    fn closed_at_open(&self, shard: &str) -> Option<&[String]> {
+        self.closed_at_open
+            .get()
+            .and_then(|closed| closed.get(shard))
+            .map(Vec::as_slice)
     }
 
     fn is_trimmed(&self, shard: &str) -> bool {
@@ -845,7 +863,7 @@ async fn coordinate(subscription: Arc<Subscription>, reading: oneshot::Sender<()
                         key,
                         lineage,
                         finished,
-                    } = match startable(bus, &stream_key, shard, &by_id, store.as_ref()).await {
+                    } = match startable(bus, &stream_key, shard, store.as_ref()).await {
                         Ok(Some(startable)) => startable,
                         Ok(None) => continue,
                         Err(err) => {
@@ -860,7 +878,7 @@ async fn coordinate(subscription: Arc<Subscription>, reading: oneshot::Sender<()
                                 positioned.push(cursor);
                                 started
                             });
-                            let parents = listed_parents(shard, &by_id);
+                            let parents = named_parents(shard);
                             let waits = finished || !parents.is_empty() || is_closed(shard);
                             if first {
                                 opened.taken.insert(id.clone(), finished);
@@ -1001,7 +1019,6 @@ async fn reach_back(
         return failed;
     }
     let stream: Arc<str> = Arc::from(descriptor.stream());
-    let by_id: HashMap<&str, &Shard> = opened.listed.iter().map(|s| (s.shard_id(), s)).collect();
     for shard in &opened.listed {
         let id = shard.shard_id();
         if opened.taken.contains_key(id) || opened.elsewhere.contains(id) {
@@ -1023,7 +1040,7 @@ async fn reach_back(
                     lineage: Lineage::Continues,
                     rewind: None,
                     from: None,
-                    hold: Some(Hold::new(listed_parents(shard, &by_id), finished, true)),
+                    hold: Some(Hold::new(named_parents(shard), finished, true)),
                     started: None,
                 };
                 readers.insert(id.to_owned(), start_reader(subscription, key, opening));
@@ -1131,10 +1148,9 @@ async fn startable(
     bus: &SeekState,
     stream: &Arc<str>,
     shard: &Shard,
-    by_id: &HashMap<&str, &Shard>,
     store: &dyn LeaseStore,
 ) -> Result<Option<Startable>, KinesisError> {
-    let lineage = match parents(bus, stream, &listed_parents(shard, by_id), store).await {
+    let lineage = match parents(bus, stream, &named_parents(shard), store).await {
         Parents::Pending => return Ok(None),
         Parents::Consumed => Lineage::Continues,
         Parents::Skipped => Lineage::Opens,
@@ -1159,19 +1175,13 @@ pub(crate) enum Parents {
     /// A parent still has records to deliver: the child waits, which is what keeps per-key
     /// ordering across a split.
     Pending,
-    /// A parent was read to its end under this lease table, so the child continues that reading.
+    /// A parent was read under this lease table, to its end or until retention removed it, so the
+    /// child continues that reading.
     Consumed,
-    /// The shard has no parent to wait for: none at all, trimmed out of the listing, or closed
-    /// with no checkpoint while the subscription starts at the tip (its history is being skipped
-    /// by request).
+    /// The shard has no parent to wait for: none at all, one trimmed before anybody read it, or one
+    /// whose history a start at the tip skips (closed in the subscription's first listing, with no
+    /// record of it ever handed out, and itself not the continuation of a parent that was read).
     Skipped,
-}
-
-/// A parent of a shard that the listing still holds.
-#[derive(Debug)]
-pub(crate) struct Parent {
-    id: String,
-    closed: bool,
 }
 
 pub(crate) fn parent_ids(shard: &Shard) -> impl Iterator<Item = &str> {
@@ -1180,43 +1190,53 @@ pub(crate) fn parent_ids(shard: &Shard) -> impl Iterator<Item = &str> {
         .flatten()
 }
 
-/// The parents of `shard` that are not trimmed past retention.
-fn listed_parents(shard: &Shard, by_id: &HashMap<&str, &Shard>) -> Vec<Parent> {
-    parent_ids(shard)
-        .filter_map(|id| by_id.get(id))
-        .map(|parent| Parent {
-            id: parent.shard_id().to_owned(),
-            closed: is_closed(parent),
-        })
-        .collect()
+/// The parents `shard` names. [`parents`] decides which of them it waits for.
+fn named_parents(shard: &Shard) -> Vec<String> {
+    parent_ids(shard).map(str::to_owned).collect()
 }
 
 pub(crate) async fn parents(
     bus: &SeekState,
     stream: &str,
-    listed: &[Parent],
+    named: &[String],
     store: &dyn LeaseStore,
 ) -> Parents {
     let mut outcome = Parents::Skipped;
     let history = bus.history().is_some();
-    for parent in listed {
-        // A held reader took its parents from an older listing. A trimmed parent whose reader
-        // is still live here may have fetched records left to hand out.
-        if bus.is_trimmed(&parent.id) && bus.handle(&parent.id).is_none() {
-            continue;
-        }
+    for parent in named {
+        // Retention removes a parent from the listing while its reader here may still have
+        // fetched records to hand out, so it holds the child back until that reader is gone.
+        // Looked at before the row: a reader marks its shard read before it deregisters.
+        let gone = bus.is_trimmed(parent) && bus.handle(parent).is_none();
         // A parent being read again stays marked finished until its first record settles, and
         // its reader may give up before that.
-        if bus.replaying(&parent.id) {
+        if !gone && bus.replaying(parent) {
             return Parents::Pending;
         }
-        let key = LeaseKey::new(stream, parent.id.as_str());
+        let key = LeaseKey::new(stream, parent.as_str());
         let Ok(state) = store.read(&key).await else {
             return Parents::Pending;
         };
         match state.checkpoint.as_deref() {
+            // Also once it is trimmed: what reached the child since follows what was read.
             Some(SHARD_END) => outcome = Parents::Consumed,
-            None if parent.closed && !history => {}
+            // Nobody is left to read it. What retention left of a reading that had begun is in
+            // the child, so the child continues it instead of opening at the tip.
+            None if gone && state.opened_at.is_none() => {}
+            _ if gone => outcome = Parents::Consumed,
+            // History skipped by request: the parent was closed before this subscription saw the
+            // stream, and nobody ever handed a record of it out. A shard split since then is read
+            // to its end first, or the child would start beside it, at a tip taken past what
+            // reached the child meanwhile. So is one that continues a parent of its own: its
+            // reader opens at its beginning, not at the tip.
+            None if !history && state.opened_at.is_none() => {
+                let Some(before) = bus.closed_at_open(parent) else {
+                    return Parents::Pending;
+                };
+                if Box::pin(parents(bus, stream, before, store)).await != Parents::Skipped {
+                    return Parents::Pending;
+                }
+            }
             _ => return Parents::Pending,
         }
     }

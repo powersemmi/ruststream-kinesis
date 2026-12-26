@@ -34,10 +34,10 @@ pub(crate) enum Lineage {
     /// The shard opens at the subscription's position: the stored checkpoint, a sought position,
     /// or the tip.
     Opens,
-    /// A parent was read to its end, so whatever landed on this shard since the split follows
-    /// what was delivered. Without a checkpoint the shard opens at its own beginning, as the
-    /// vendor's consumer library opens a child: opening it at the tip would skip every record
-    /// written to it before its reader started.
+    /// A parent was read, to its end or until retention removed it, so whatever landed on this
+    /// shard since the split follows what was delivered. Without a checkpoint the shard opens at
+    /// its own beginning, as the vendor's consumer library opens a child: opening it at the tip
+    /// would skip every record written to it before its reader started.
     Continues,
 }
 

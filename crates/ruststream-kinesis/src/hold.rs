@@ -2,13 +2,16 @@
 //!
 //! A start position reaches a subscription as a seek made between `subscribe` and the first poll
 //! of its stream. Until that poll, a reader of a shard the position may reach into the history of
-//! (a closed or finished shard, and a shard with a listed parent) keeps its lease and concludes
+//! (a closed or finished shard, and a shard with a parent) keeps its lease and concludes
 //! nothing: it delivers no record, marks no shard finished, and so starts no child. A reader of
 //! any other shard reads from the start.
 //!
 //! A position in history also makes every child wait its turn again. The reader keeps the lease
 //! while it waits for its parents and then opens afresh at the position, so neither a cursor
-//! fetched before nor the lease row has a part in it.
+//! fetched before nor the lease row has a part in it. A seek to the tip made meanwhile is the
+//! exception: the tip moves, so the reader looks for the first record after it and opens there.
+
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -16,20 +19,26 @@ use tokio::time::sleep;
 use crate::cursor::{ShardStart, StreamStart};
 use crate::lease::LeaseKey;
 use crate::renewal::{Halt, LeaseKeeper, RENEW_EVERY};
-use crate::reposition::Seeks;
-use crate::subscriber::{Parent, Parents, SeekState, ShardSeek, parents};
+use crate::reposition::{PastTip, Seeks};
+use crate::subscriber::{Parents, SeekState, ShardSeek, parents};
+
+/// How often a reader whose turn has come looks for the first record after a sought tip: the rate
+/// an idle shard is read at by default.
+const TIP_CHECK: Duration = Duration::from_secs(1);
 
 /// What one held reader waits for.
 #[derive(Debug)]
 pub(crate) struct Hold {
-    /// The parents of the shard the listing holds.
-    parents: Vec<Parent>,
+    /// The parents the shard names.
+    parents: Vec<String>,
     /// The lease table marks the shard read to its end.
     finished: bool,
     /// The reader holds no cursor: it opens only when its turn comes.
     parked: bool,
     /// Where the last seek granted to this reader put it.
     sought: Option<ShardStart>,
+    /// An iterator at the sought tip, until the first record after it is known.
+    tip: Option<String>,
 }
 
 /// What a held reader does next, as far as the first poll of the subscription.
@@ -45,12 +54,13 @@ pub(crate) enum Polled {
 }
 
 impl Hold {
-    pub(crate) const fn new(parents: Vec<Parent>, finished: bool, parked: bool) -> Self {
+    pub(crate) const fn new(parents: Vec<String>, finished: bool, parked: bool) -> Self {
         Self {
             parents,
             finished,
             parked,
             sought: None,
+            tip: None,
         }
     }
 
@@ -73,8 +83,23 @@ impl Hold {
                 "no live reader for this shard (not owned, or finished)",
             );
         } else if let Some(moved) = seeks.apply(seek).await {
+            self.tip =
+                (moved.start == ShardStart::Stream(StreamStart::Latest)).then_some(moved.iterator);
             self.sought = Some(moved.start);
             let _ = moved.done.send(Ok(()));
+        }
+    }
+
+    /// Looks for the first record after a sought tip, which is where the turn then opens.
+    async fn follow_tip(&mut self, seeks: &Seeks<'_>) {
+        let Some(iterator) = self.tip.take() else {
+            return;
+        };
+        match seeks.past_tip(iterator).await {
+            PastTip::Quiet(next) => self.tip = Some(next),
+            PastTip::Record(sequence) => self.sought = Some(ShardStart::At(sequence)),
+            PastTip::End => {}
+            PastTip::Unknown => self.sought = Some(ShardStart::Stream(StreamStart::Horizon)),
         }
     }
 
@@ -126,7 +151,7 @@ impl Hold {
     }
 
     /// Waits until every parent is read, keeping the lease and serving seeks, and says where the
-    /// shard opens.
+    /// shard opens. After a seek to the tip it also waits for the first record past it.
     ///
     /// # Errors
     ///
@@ -150,8 +175,10 @@ impl Hold {
                 self.take(seeks, seek).await;
             }
             keeper.renew_if_due().await.map_err(|_| Halt::Lost)?;
+            self.follow_tip(seeks).await;
             let standing = parents(bus, lease.stream(), &self.parents, keeper.store()).await;
-            if standing != Parents::Pending {
+            let pending = standing == Parents::Pending;
+            if !pending && self.tip.is_none() {
                 break;
             }
             tokio::select! {
@@ -159,13 +186,15 @@ impl Hold {
                 seek = seeks.recv() => self.take(seeks, seek).await,
                 _ = ends.changed() => {}
                 // A parent another instance reads ends without a word here.
-                () = sleep(RENEW_EVERY) => {}
+                () = sleep(if pending { RENEW_EVERY } else { TIP_CHECK }) => {}
             }
         }
+        // A seek to the tip that landed before this reader could take one left no tip to open at:
+        // the shard opens at its beginning, as any child does whose reader starts after a seek.
         Ok(self
             .sought
             .clone()
-            .unwrap_or_else(|| ShardStart::Stream(bus.installed().unwrap_or(StreamStart::Latest))))
+            .unwrap_or_else(|| ShardStart::Stream(bus.history().unwrap_or(StreamStart::Horizon))))
     }
 }
 

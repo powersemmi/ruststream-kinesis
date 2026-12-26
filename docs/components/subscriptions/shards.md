@@ -17,7 +17,7 @@ Records of different shards have no order between them, and one subscription rea
 For each shard the subscription takes a lease in the [lease store](../leases/index.md); a shard another instance holds is left to that instance.
 The listing repeats every ten seconds, so a shard that a split or a merge adds is picked up within that time.
 A child shard starts only after every parent is fully read and checkpointed as finished, which keeps the order of a key across resharding.
-A parent the subscription never read, while it opens at the tip, does not hold its children back.
+A subscription that opens at the tip does not wait for a parent that was closed before it opened and that nobody has read from.
 How a publish names the key is on the [Keys](../publishing/keys.md) page.
 The in-process transport of a [`TestApp`](api:ruststream::testing::TestApp) test keeps one shard per stream, so there every record is ordered against every other.
 
