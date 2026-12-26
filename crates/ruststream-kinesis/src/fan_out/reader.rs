@@ -443,13 +443,14 @@ impl ShardRead<'_> {
     ///
     /// `Some` is a seek granted while a report waited for room. While `landing` holds seeks,
     /// failures are logged rather than put on the subscription's stream: the handler that would
-    /// make room there is one of those waiting.
+    /// make room there is one of those waiting. The failure that stops the reader is their error,
+    /// and is reported once they have it.
     async fn refused(
         &mut self,
         failure: SubscribeFailure,
         landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
     ) -> Result<Option<Moved>, Stop> {
-        let err = match failure {
+        let (source, gone) = match failure {
             SubscribeFailure::Service(err) => {
                 // Boxed: a refusal is the cold path, and the error is large.
                 let err = *err;
@@ -467,17 +468,24 @@ impl ShardRead<'_> {
                 }
                 let gone =
                     service.is_some_and(SubscribeToShardError::is_resource_not_found_exception);
-                let err = self.read_error(sdk_err(&err));
-                if gone {
-                    // Dropped first: those callers get an error before the report waits.
-                    landing.clear();
-                    self.report(err).await?;
-                    return Err(Stop::Gone);
-                }
-                err
+                (sdk_err(&err), gone)
             }
-            SubscribeFailure::Request(reason) => self.read_error(reason),
+            SubscribeFailure::Request(reason) => (reason, false),
         };
+        let stop = if gone {
+            Some(Stop::Gone)
+        } else {
+            self.failed().err()
+        };
+        if let Some(stop) = stop {
+            let reason = source.to_string();
+            for done in landing.drain(..) {
+                let _ = done.send(Err(self.read_error(reason.as_str().into())));
+            }
+            self.report_last(source).await?;
+            return Err(stop);
+        }
+        let err = self.read_error(source);
         let moved = if landing.is_empty() {
             self.report(err).await?
         } else {
@@ -489,7 +497,6 @@ impl ShardRead<'_> {
             );
             None
         };
-        self.failed()?;
         self.pause_until(Instant::now() + FAILURE_PAUSE).await?;
         Ok(moved)
     }
@@ -565,8 +572,7 @@ impl ShardRead<'_> {
                         SubscribeToShardEventStreamError::is_resource_not_found_exception,
                     );
                     if gone {
-                        let err = self.read_error(sdk_err(&err));
-                        self.report(err).await?;
+                        self.report_last(sdk_err(&err)).await?;
                         return Err(Stop::Gone);
                     }
                     tracing::warn!(
@@ -677,6 +683,19 @@ impl ShardRead<'_> {
     /// Reports an error on the subscription's stream.
     async fn report(&mut self, err: KinesisError) -> Result<Option<Moved>, Stop> {
         self.send(Stamped::unstamped(Err(err))).await
+    }
+
+    /// Reports what stops the reader. A seek granted while the report waits for room gets the same
+    /// error: no subscription will open at its position.
+    async fn report_last(
+        &mut self,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    ) -> Result<(), Stop> {
+        let reason = source.to_string();
+        if let Some(moved) = self.report(self.read_error(source)).await? {
+            let _ = moved.done.send(Err(self.read_error(reason.into())));
+        }
+        Ok(())
     }
 
     fn read_error(&self, source: Box<dyn std::error::Error + Send + Sync>) -> KinesisError {
@@ -1238,6 +1257,72 @@ mod tests {
             matches!(answered, Ok(Ok(Ok(())))),
             "the seek has not landed"
         );
+    }
+
+    /// Sends a seek to the horizon and waits for its answer. An answer dropped unsent reads as
+    /// success to a seek of the whole stream, so it is a failure here.
+    async fn sought(reader: &Reader) -> Result<(), KinesisError> {
+        let (done, landed) = oneshot::channel();
+        reader
+            .seeks
+            .send(ShardSeek {
+                start: ShardStart::Stream(StreamStart::Horizon),
+                done,
+            })
+            .expect("the reader takes seeks");
+        tokio::time::timeout(Duration::from_secs(600), landed)
+            .await
+            .expect("the seek is answered within ten minutes")
+            .expect("the seek is answered, not dropped")
+    }
+
+    /// The reader hands the shard back without a subscription at the sought position: the seek
+    /// moved nothing, and its caller has to hear so.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_whose_subscription_never_opens_is_an_error() {
+        for (code, times) in [
+            ("InternalFailureException", MAX_FAILURES as usize + 1),
+            ("ResourceNotFoundException", 1),
+        ] {
+            let mut responses = vec![
+                subscription(&[Frame::Event(&[("101", "a")], Some("101"))]),
+                granted(),
+            ];
+            responses.extend((0..times).map(|_| refused(code)));
+            let mut reader = Reader::start(responses, 8).await;
+            assert_eq!(reader.ack_next().await, b"a");
+
+            let answer = sought(&reader).await;
+
+            assert!(matches!(answer, Err(KinesisError::Read { .. })), "{code}");
+            let reported = reader.next().await;
+            assert!(
+                matches!(reported.item, Err(KinesisError::Read { .. })),
+                "{code}: what stopped the reader is reported too"
+            );
+            reader.finished().await;
+        }
+    }
+
+    /// A seek granted while the last report waits for room has no reader left to land it.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_taken_by_a_reader_that_stops_is_an_error() {
+        let mut reader = Reader::start(
+            vec![
+                subscription(&[Frame::Event(&[("101", "a")], Some("101"))]),
+                refused("ResourceNotFoundException"),
+                granted(),
+            ],
+            1,
+        )
+        .await;
+        // The first record fills the channel, and the refusal's report waits behind it.
+        tokio::time::sleep(2 * RESUBSCRIBE_GAP).await;
+
+        let answer = sought(&reader).await;
+
+        assert!(matches!(answer, Err(KinesisError::Read { .. })));
+        reader.finished().await;
     }
 
     #[tokio::test(start_paused = true)]
