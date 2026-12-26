@@ -16,10 +16,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 
-use crate::cursor::{ShardStart, StreamStart};
+use crate::cursor::{PassedOver, Reading, ShardStart, StreamStart};
 use crate::lease::LeaseKey;
 use crate::renewal::{Halt, LeaseKeeper, RENEW_EVERY};
-use crate::reposition::{PastTip, Seeks};
+use crate::reposition::{Moved, PastTip, Seeks};
 use crate::subscriber::{Parents, SeekState, ShardSeek, parents};
 
 /// How often a reader whose turn has come looks for the first record after a sought tip: the rate
@@ -36,9 +36,17 @@ pub(crate) struct Hold {
     /// The reader holds no cursor: it opens only when its turn comes.
     parked: bool,
     /// Where the last seek granted to this reader put it.
-    sought: Option<ShardStart>,
+    sought: Option<Sought>,
     /// An iterator at the sought tip, until the first record after it is known.
     tip: Option<String>,
+}
+
+/// A granted seek a held reader opens at when its turn comes.
+#[derive(Debug)]
+struct Sought {
+    start: ShardStart,
+    /// What the lease row held when the seek was granted.
+    passed_over: PassedOver,
 }
 
 /// What a held reader does next, as far as the first poll of the subscription.
@@ -69,8 +77,27 @@ impl Hold {
     }
 
     /// Records a seek the reader took up, which is where a later turn opens.
-    pub(crate) fn sought(&mut self, start: &ShardStart) {
-        self.sought = Some(start.clone());
+    pub(crate) fn sought(&mut self, moved: &Moved) {
+        self.sought = Some(Sought {
+            start: moved.start.clone(),
+            passed_over: moved.passed_over.clone(),
+        });
+    }
+
+    /// Leaves the shard's next reader where this one was to open, for a reader that stops before
+    /// it reads. A sought record goes into `reading`, since only this shard's reader knows it; a
+    /// position of the whole stream is owed to the shard.
+    pub(crate) fn leave(&self, bus: &SeekState, shard: &str, reading: &mut Reading) {
+        match &self.sought {
+            Some(Sought { start, passed_over }) if !matches!(start, ShardStart::Stream(_)) => {
+                *reading = Reading {
+                    rewind: Some(start.clone()),
+                    unrecorded: true,
+                    passed_over: Some(passed_over.clone()),
+                };
+            }
+            _ => bus.owe(shard),
+        }
     }
 
     /// Serves a seek for a reader that holds no cursor: granted, it moves where the turn opens.
@@ -83,9 +110,9 @@ impl Hold {
                 "no live reader for this shard (not owned, or finished)",
             );
         } else if let Some(moved) = seeks.apply(seek).await {
+            self.sought(&moved);
             self.tip =
                 (moved.start == ShardStart::Stream(StreamStart::Latest)).then_some(moved.iterator);
-            self.sought = Some(moved.start);
             let _ = moved.done.send(Ok(()));
         }
     }
@@ -95,11 +122,17 @@ impl Hold {
         let Some(iterator) = self.tip.take() else {
             return;
         };
-        match seeks.past_tip(iterator).await {
-            PastTip::Quiet(next) => self.tip = Some(next),
-            PastTip::Record(sequence) => self.sought = Some(ShardStart::At(sequence)),
-            PastTip::End => {}
-            PastTip::Unknown => self.sought = Some(ShardStart::Stream(StreamStart::Horizon)),
+        let start = match seeks.past_tip(iterator).await {
+            PastTip::Quiet(next) => {
+                self.tip = Some(next);
+                return;
+            }
+            PastTip::Record(sequence) => ShardStart::At(sequence),
+            PastTip::End => return,
+            PastTip::Unknown => ShardStart::Stream(StreamStart::Horizon),
+        };
+        if let Some(sought) = &mut self.sought {
+            sought.start = start;
         }
     }
 
@@ -109,6 +142,8 @@ impl Hold {
     /// # Errors
     ///
     /// [`Halt::Closed`] when the subscription is gone, and [`Halt::Lost`] when the lease was lost.
+    /// A parked reader that lost it holds no reading that names its position: see
+    /// [`leave`](Self::leave).
     ///
     /// # Cancel safety
     ///
@@ -191,10 +226,10 @@ impl Hold {
         }
         // A seek to the tip that landed before this reader could take one left no tip to open at:
         // the shard opens at its beginning, as any child does whose reader starts after a seek.
-        Ok(self
-            .sought
-            .clone()
-            .unwrap_or_else(|| ShardStart::Stream(bus.history().unwrap_or(StreamStart::Horizon))))
+        Ok(self.sought.as_ref().map_or_else(
+            || ShardStart::Stream(bus.history().unwrap_or(StreamStart::Horizon)),
+            |sought| sought.start.clone(),
+        ))
     }
 }
 

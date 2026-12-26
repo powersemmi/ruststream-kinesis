@@ -289,7 +289,12 @@ impl ShardRead<'_> {
             }
             Ok(Polled::Finished) | Err(Halt::Closed) => Err(Stop::Closed),
             Ok(other) => Ok(other),
-            Err(Halt::Lost) => Err(Stop::Fenced),
+            Err(Halt::Lost) => {
+                if hold.parked() {
+                    hold.leave(&subscription.bus, shard, &mut self.reading);
+                }
+                Err(Stop::Fenced)
+            }
         }
     }
 
@@ -319,7 +324,7 @@ impl ShardRead<'_> {
             }
             Err(Halt::Closed) => Err(Stop::Closed),
             Err(Halt::Lost) => {
-                subscription.bus.owe(self.lease.shard());
+                hold.leave(&subscription.bus, self.lease.shard(), &mut self.reading);
                 Err(Stop::Fenced)
             }
         }
@@ -413,6 +418,9 @@ impl ShardRead<'_> {
         moved: Moved,
         landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
     ) -> ShardStart {
+        if let Some(hold) = &mut self.hold {
+            hold.sought(&moved);
+        }
         // A sought position is a reading of its own: its first record becomes the place the
         // shard's next owner opens at.
         self.reading = Reading {
@@ -421,9 +429,6 @@ impl ShardRead<'_> {
             passed_over: Some(moved.passed_over),
         };
         self.tracker = self.reading.watermark();
-        if let Some(hold) = &mut self.hold {
-            hold.sought(&moved.start);
-        }
         landing.push(moved.done);
         moved.start
     }
@@ -952,6 +957,23 @@ mod tests {
             responses: Vec<ReplayEvent>,
             capacity: usize,
         ) -> Self {
+            let opening = Opening {
+                lineage: Lineage::Opens,
+                rewind,
+                from,
+                hold: None,
+                started: None,
+            };
+            Self::opening(store, opening, responses, capacity).await
+        }
+
+        /// A reader over `store` that takes the shard up as `opening` says.
+        async fn opening(
+            store: Arc<Counted>,
+            opening: Opening,
+            responses: Vec<ReplayEvent>,
+            capacity: usize,
+        ) -> Self {
             let replay = StaticReplayClient::new(responses);
             let key = Arc::new(LeaseKey::new(Arc::from("orders"), SHARD));
             assert!(
@@ -996,13 +1018,7 @@ mod tests {
                 Arc::clone(&key),
                 gate,
                 seek_rx,
-                Opening {
-                    lineage: Lineage::Opens,
-                    rewind,
-                    from,
-                    hold: None,
-                    started: None,
-                },
+                opening,
             ));
             Self {
                 replay,
@@ -1201,6 +1217,31 @@ mod tests {
         next.finished().await;
 
         assert_eq!(starting_positions(&next.replay), ["TRIM_HORIZON"]);
+    }
+
+    /// A reader that waits for its turn is sought to a record behind the checkpoint of an earlier
+    /// run, and loses its lease before the turn comes.
+    #[tokio::test(start_paused = true)]
+    async fn the_reader_after_one_that_lost_its_lease_in_the_wait_keeps_a_sought_record() {
+        let store = run_before().await;
+        let opening = Opening {
+            lineage: Lineage::Continues,
+            rewind: None,
+            from: None,
+            hold: Some(Hold::new(Vec::new(), false, true)),
+            started: None,
+        };
+        let mut first = Reader::opening(Arc::clone(&store), opening, vec![granted()], 8).await;
+        let (done, landed) = oneshot::channel();
+        let start = ShardStart::At("101".to_owned());
+        let sent = first.seeks.send(ShardSeek { start, done });
+        assert!(sent.is_ok(), "the reader takes seeks");
+        let answer = landed.await.expect("the seek is answered");
+        answer.expect("the record is granted");
+        store.lose_lease.store(true, Ordering::Relaxed);
+        let left = first.finished().await;
+
+        assert_eq!(goes_on_at(store, left).await, ["AT_SEQUENCE_NUMBER 101"]);
     }
 
     #[tokio::test(start_paused = true)]
