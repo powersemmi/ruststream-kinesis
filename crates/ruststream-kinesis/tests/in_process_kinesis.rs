@@ -302,6 +302,23 @@ async fn a_seek_handle_reports_the_closed_connection_after_shutdown() {
     );
 }
 
+// A seek handle outlives the subscription it came from, and nothing is left to move then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_handle_reports_a_dropped_subscription() {
+    let broker = connected().await;
+    let subscriber = subscribe(&broker, "orders").await;
+    let seeker = subscriber.seeker();
+    publish(&broker, "orders", b"one").await;
+
+    drop(subscriber);
+
+    let answer = seeker.seek(KinesisPosition::horizon()).await;
+    assert!(
+        matches!(answer, Err(KinesisError::NotConnected)),
+        "got {answer:?}"
+    );
+}
+
 // The subscription on a stream reads every record written to it, and a subscription on another
 // stream reads none: the rule the harness waits on when it runs the same test live.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

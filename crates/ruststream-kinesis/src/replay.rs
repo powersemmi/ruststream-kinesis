@@ -44,6 +44,7 @@ pub(crate) fn read_again(listed: &[Shard], taken: &HashMap<String, bool>) -> Has
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
@@ -54,7 +55,7 @@ mod tests {
     use aws_smithy_types::base64;
     use aws_smithy_types::body::SdkBody;
     use futures::future::BoxFuture;
-    use futures::{FutureExt, StreamExt};
+    use futures::{FutureExt, StreamExt, poll};
     use ruststream::{IncomingMessage, Seekable, Seeker, Settle, Subscriber};
     use serde_json::{Value, json};
     use tokio::runtime::Handle;
@@ -1023,6 +1024,53 @@ mod tests {
         .await;
 
         assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    /// A seek handle outlives the subscription it came from. Nothing is left to move then, so no
+    /// position is granted, neither while the readers are still stopping nor after they have.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_after_the_subscription_is_dropped_is_refused() {
+        let subscriber = opened(&run_before().await, |request| {
+            four_records(&request, |_| None)
+        })
+        .await;
+        let seeker = subscriber.seeker();
+        drop(subscriber);
+
+        for wait in [Duration::ZERO, Duration::from_secs(60)] {
+            sleep(wait).await;
+            for position in [
+                KinesisPosition::horizon(),
+                KinesisPosition::latest(),
+                KinesisPosition::sequence("s", "1"),
+            ] {
+                let answer = seeker.seek(position.clone()).await;
+                assert!(
+                    matches!(answer, Err(KinesisError::NotConnected)),
+                    "{position:?} after {wait:?}: {answer:?}"
+                );
+            }
+        }
+    }
+
+    /// The readers stop without answering a seek that the subscription is dropped under.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_under_way_when_the_subscription_is_dropped_is_refused() {
+        let subscriber = opened(&run_before().await, |request| {
+            four_records(&request, |_| None)
+        })
+        .await;
+        let seeker = subscriber.seeker();
+        let mut seek = pin!(seeker.seek(KinesisPosition::horizon()));
+        assert!(poll!(&mut seek).is_pending(), "the reader has not answered");
+
+        drop(subscriber);
+
+        let answer = seek.await;
+        assert!(
+            matches!(answer, Err(KinesisError::NotConnected)),
+            "{answer:?}"
+        );
     }
 
     /// Longer than the reader retries for, so it gives up and the shard gets another one.

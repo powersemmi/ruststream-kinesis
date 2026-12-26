@@ -138,6 +138,7 @@ impl LogDeliveries {
 
 impl Drop for LogDeliveries {
     fn drop(&mut self) {
+        self.control().close();
         self.bus.log().unsubscribe(self.id);
     }
 }

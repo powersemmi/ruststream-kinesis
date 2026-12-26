@@ -22,7 +22,7 @@ A seek moves this instance and no other.
 It writes no [checkpoint](../settlement/index.md): it starts the checkpoint bookkeeping of the shards it moves afresh, so an acknowledgement of a record delivered before the seek no longer moves the checkpoint.
 The next acknowledgement after the seek checkpoints from the new position.
 Records from that position onward are delivered again, which at-least-once delivery allows.
-A seek after the service shut down returns [`KinesisError::NotConnected`](../broker/shutdown.md).
+A seek after the service shut down, or after the subscription is dropped, returns [`KinesisError::NotConnected`](../broker/shutdown.md).
 A batch handler reaches the same key through its [`KinesisBatchContext`](../context/batch-context.md).
 A position that has to apply on every startup belongs in [`start_at`](./start-at.md) instead.
 
