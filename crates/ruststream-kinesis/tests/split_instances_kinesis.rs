@@ -140,7 +140,6 @@ async fn a_second_instance_leaves_a_finished_parent_whose_child_is_read_elsewher
 
     second.stop().await;
     first.stop().await;
-    stream.delete().await;
     assert_eq!(read, (0..8).collect::<Vec<_>>());
     assert!(again.is_empty(), "the second instance delivered {again:?}");
 }
@@ -174,7 +173,6 @@ async fn a_child_waiting_for_its_parent_keeps_its_lease() {
 
     second.stop().await;
     first.stop().await;
-    stream.delete().await;
     assert!(
         beside.is_empty(),
         "the second instance delivered {beside:?}"
@@ -231,7 +229,6 @@ async fn a_start_at_a_sequence_on_a_finished_shard_is_refused() {
         }
         Err(err) => Some(err.to_string()),
     };
-    stream.delete().await;
     assert_eq!(read, (0..8).collect::<Vec<_>>());
     let refusal = refusal.expect("the start is refused");
     assert!(refusal.contains("no live reader"), "{refusal}");

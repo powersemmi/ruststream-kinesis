@@ -63,7 +63,8 @@ async fn a_publish_does_not_wait_for_a_busy_thread_that_published_before() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
-    let stream = format!("rt-busy-thread-{}", std::process::id());
+    let streams = live::Streams::default();
+    let stream = streams.own(format!("rt-busy-thread-{}", std::process::id()));
     create_stream(&endpoint, &stream).await;
     let connected = KinesisBroker::new()
         .endpoint(&endpoint)

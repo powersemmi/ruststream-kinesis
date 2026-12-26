@@ -210,7 +210,8 @@ async fn create_if_missing_provisions_the_shard_count_it_names() {
     };
     let client = observer(&endpoint).await;
     let connected = connect(&endpoint).await;
-    let stream_name = unique("provision");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("provision"));
 
     let subscriber = source(&stream_name)
         .create_if_missing(3)
@@ -250,7 +251,8 @@ async fn a_partition_key_pins_its_records_to_one_shard_and_distinct_keys_spread(
         return;
     };
     let connected = connect(&endpoint).await;
-    let stream_name = unique("routing");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("routing"));
 
     let mut subscriber = from_horizon(&stream_name, 2)
         .subscribe(&connected)
@@ -331,7 +333,8 @@ async fn a_split_hands_the_stream_to_the_children_once_the_parent_is_consumed() 
     let client = observer(&endpoint).await;
     let leases = Arc::new(MemoryLeaseStore::new());
     let connected = connect_with(&endpoint, &leases).await;
-    let stream_name = unique("split");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("split"));
 
     let mut subscriber = from_horizon(&stream_name, 1)
         .subscribe(&connected)
@@ -417,7 +420,8 @@ async fn a_split_with_a_record_unsettled_keeps_order_and_loses_nothing_at_the_ti
     };
     let client = observer(&endpoint).await;
     let connected = connect(&endpoint).await;
-    let stream_name = unique("split-unsettled");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("split-unsettled"));
 
     let mut subscriber = source(&stream_name)
         .create_if_missing(1)
@@ -474,7 +478,8 @@ async fn a_split_of_a_quiet_shard_loses_nothing_at_the_tip() {
     };
     let client = observer(&endpoint).await;
     let connected = connect(&endpoint).await;
-    let stream_name = unique("split-quiet");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("split-quiet"));
 
     // The pause between reads is longer than the pause between listings, so the listing that
     // shows the children comes first.
@@ -533,7 +538,8 @@ async fn one_instance_reads_a_shard_and_the_other_waits() {
     let leases = Arc::new(MemoryLeaseStore::new());
     let first = connect_with(&endpoint, &leases).await;
     let second = connect_with(&endpoint, &leases).await;
-    let stream_name = unique("exclusive");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("exclusive"));
 
     let mut one = from_horizon(&stream_name, 1)
         .subscribe(&first)
@@ -608,7 +614,8 @@ async fn a_merge_gates_the_child_on_both_of_its_parents() {
     let client = observer(&endpoint).await;
     let leases = Arc::new(MemoryLeaseStore::new());
     let connected = connect_with(&endpoint, &leases).await;
-    let stream_name = unique("merge");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("merge"));
 
     let mut subscriber = from_horizon(&stream_name, 2)
         .subscribe(&connected)
@@ -706,7 +713,8 @@ async fn a_shard_taken_over_mid_run_resumes_from_its_checkpoint() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("takeover");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("takeover"));
     client
         .create_stream()
         .stream_name(&stream_name)
@@ -789,7 +797,8 @@ async fn a_child_shard_started_mid_run_reads_what_landed_before_its_reader() {
     let client = observer(&endpoint).await;
     let leases = Arc::new(MemoryLeaseStore::new());
     let connected = connect_with(&endpoint, &leases).await;
-    let stream_name = unique("child-tip");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("child-tip"));
 
     let mut subscriber = StartAt::new(
         source(&stream_name).create_if_missing(1),
@@ -939,7 +948,8 @@ async fn a_stalled_consumer_keeps_its_lease_and_a_lost_lease_stops_the_shard() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("stalled");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("stalled"));
     client
         .create_stream()
         .stream_name(&stream_name)

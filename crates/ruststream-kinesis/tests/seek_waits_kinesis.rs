@@ -238,8 +238,13 @@ async fn put(client: &aws_sdk_kinesis::Client, stream: &str, id: u64) {
 }
 
 /// A one-shard stream of this run's own, holding `records` jobs numbered from zero.
-async fn seeded(client: &aws_sdk_kinesis::Client, name: &str, records: u64) -> String {
-    let stream = format!("seek-{name}-{}", std::process::id());
+async fn seeded(
+    client: &aws_sdk_kinesis::Client,
+    streams: &live::Streams,
+    name: &str,
+    records: u64,
+) -> String {
+    let stream = streams.own(format!("seek-{name}-{}", std::process::id()));
     client
         .create_stream()
         .stream_name(&stream)
@@ -356,7 +361,8 @@ async fn seek_under_backlog(
         return;
     };
     let client = observer(&endpoint).await;
-    let stream = seeded(&client, name, records).await;
+    let streams = live::Streams::default();
+    let stream = seeded(&client, &streams, name, records).await;
     let leases = Counting::new();
     let (events, mut seen) = mpsc::unbounded_channel();
     let handler = Seeking {
@@ -414,7 +420,8 @@ async fn stop_during_seek(reader: Reader, name: &str) {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream = seeded(&client, name, BACKLOG).await;
+    let streams = live::Streams::default();
+    let stream = seeded(&client, &streams, name, BACKLOG).await;
     let leases = Counting::new();
     let (events, mut seen) = mpsc::unbounded_channel();
     let handler = Seeking {
@@ -493,7 +500,8 @@ async fn a_seek_from_a_batch_lands_while_the_channel_is_full() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream = seeded(&client, "batch", BACKLOG).await;
+    let streams = live::Streams::default();
+    let stream = seeded(&client, &streams, "batch", BACKLOG).await;
     let leases = Counting::new();
     let (events, mut seen) = mpsc::unbounded_channel();
     let app = RustStream::new(AppInfo::new("seek", "0.1.0")).with_broker(
@@ -566,7 +574,8 @@ async fn seek_at_a_closed_shard(
         return;
     };
     let client = observer(&endpoint).await;
-    let stream = seeded(&client, name, PARENT).await;
+    let streams = live::Streams::default();
+    let stream = seeded(&client, &streams, name, PARENT).await;
     let leases = Counting::new();
     let (events, mut seen) = mpsc::unbounded_channel();
     let (split_done, split_seen) = watch::channel(false);
@@ -652,7 +661,8 @@ async fn refused_seek(reader: Reader, name: &str) {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream = seeded(&client, name, FITS).await;
+    let streams = live::Streams::default();
+    let stream = seeded(&client, &streams, name, FITS).await;
     let leases = Counting::new();
     let (events, mut seen) = mpsc::unbounded_channel();
     let handler = Seeking {

@@ -271,9 +271,10 @@ async fn kinesis_broker_passes_lifecycle() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(harness::lifecycle(
         move || live_broker(&endpoint),
-        from_horizon,
+        |name| from_horizon(&streams.own(name)),
         |connected| connected.publisher(),
     ))
     .await;
@@ -305,9 +306,10 @@ async fn kinesis_broker_flushes_on_shutdown() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(lifecycle::shutdown_flushes(
         move || live_broker(&endpoint),
-        from_horizon,
+        |name| from_horizon(&streams.own(name)),
         |connected| connected.publisher(),
         Backlog::Missed,
     ))
@@ -324,9 +326,10 @@ async fn kinesis_broker_settles_like_the_in_process_mode() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(settlement::matches_in_process(
         live_replicas(endpoint),
-        at_checkpoint,
+        |name| at_checkpoint(&streams.own(name)),
         |connected| connected.publisher(),
         Duration::ZERO,
     ))
@@ -340,9 +343,10 @@ async fn kinesis_broker_passes_seeking_suite() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(capabilities::seeking(
         move || live_broker(&endpoint),
-        from_horizon,
+        |name| from_horizon(&streams.own(name)),
         |connected| connected.publisher(),
     ))
     .await;
@@ -353,9 +357,10 @@ async fn kinesis_broker_refuses_a_seek_to_an_unknown_position() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(capabilities::seeking_unknown_position(
         move || live_broker(&endpoint),
-        from_horizon,
+        |name| from_horizon(&streams.own(name)),
         |connected| connected.publisher(),
         |_subject| KinesisPosition::sequence("shardId-000000000099", "1"),
     ))
@@ -370,9 +375,10 @@ async fn kinesis_broker_reports_a_reachable_redelivery_address() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(retry::redelivery_address(
         move || live_broker(&endpoint),
-        from_horizon,
+        |name| from_horizon(&streams.own(name)),
         |connected| connected.publisher(),
     ))
     .await;
@@ -386,9 +392,10 @@ async fn kinesis_broker_passes_batch_suite() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(capabilities::batches(
         move || live_broker(&endpoint),
-        from_horizon,
+        |name| from_horizon(&streams.own(name)),
         |connected| connected.publisher(),
     ))
     .await;
@@ -399,9 +406,10 @@ async fn kinesis_broker_passes_batch_seeking_suite() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(capabilities::batch_seeking(
         move || live_broker(&endpoint),
-        from_horizon,
+        |name| from_horizon(&streams.own(name)),
         |connected| connected.publisher(),
     ))
     .await;
@@ -412,10 +420,11 @@ async fn kinesis_broker_keeps_keyed_order() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(message_shape::keyed_order(
         move || live_broker(&endpoint),
         &unique_subject("conformance.keyed"),
-        from_horizon,
+        |name| from_horizon(&streams.own(name)),
         |connected| connected.publisher(),
         |key, _headers| Some(keyed(key)),
     ))
@@ -427,10 +436,11 @@ async fn kinesis_broker_resolves_publish_options() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(message_shape::publish_options(
         move || live_broker(&endpoint),
         &unique_subject("conformance.options"),
-        from_horizon,
+        |name| from_horizon(&streams.own(name)),
         KinesisPublish::default().partition_key(POLICY_KEY),
         partition_key_cases(),
         observed_key,
@@ -497,9 +507,10 @@ async fn kinesis_fan_out_settles_like_the_in_process_mode() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(settlement::matches_in_process(
         live_replicas(endpoint),
-        fan_out_at_checkpoint,
+        |name| fan_out_at_checkpoint(&streams.own(name)),
         |connected| connected.publisher(),
         Duration::ZERO,
     ))
@@ -511,9 +522,10 @@ async fn kinesis_fan_out_reports_a_reachable_redelivery_address() {
     let Some(endpoint) = test_endpoint() else {
         return;
     };
+    let streams = live::Streams::default();
     Box::pin(retry::redelivery_address(
         move || live_broker(&endpoint),
-        fan_out_from_horizon,
+        |name| fan_out_from_horizon(&streams.own(name)),
         |connected| connected.publisher(),
     ))
     .await;

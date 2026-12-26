@@ -272,7 +272,8 @@ async fn a_missing_consumer_is_registered_and_an_existing_one_reused_live() {
     let Some(endpoint) = live::url("KINESIS_TEST_ENDPOINT") else {
         return;
     };
-    let stream = unique("register");
+    let streams = live::Streams::default();
+    let stream = streams.own(unique("register"));
     let leases = Arc::new(MemoryLeaseStore::new());
     let client = observer(&endpoint).await;
 
@@ -300,7 +301,8 @@ async fn a_fan_out_subscription_delivers_checkpoints_and_resumes_live() {
     let Some(endpoint) = live::url("KINESIS_TEST_ENDPOINT") else {
         return;
     };
-    let stream = unique("resume");
+    let streams = live::Streams::default();
+    let stream = streams.own(unique("resume"));
     let leases = Arc::new(MemoryLeaseStore::new());
     let connected = connect(&endpoint, &leases).await;
     let mut subscriber = open(&connected, &stream, "billing", KinesisPosition::horizon()).await;
@@ -349,7 +351,8 @@ async fn a_fan_out_subscription_opened_at_the_tip_reads_what_follows_live() {
     let Some(endpoint) = live::url("KINESIS_TEST_ENDPOINT") else {
         return;
     };
-    let stream = unique("tip");
+    let streams = live::Streams::default();
+    let stream = streams.own(unique("tip"));
     let leases = Arc::new(MemoryLeaseStore::new());
     let connected = connect(&endpoint, &leases).await;
     // The stream exists with a record in it before the subscription opens at the tip.
@@ -374,7 +377,8 @@ async fn a_second_subscription_to_the_stream_is_refused_live() {
     let Some(endpoint) = live::url("KINESIS_TEST_ENDPOINT") else {
         return;
     };
-    let stream = unique("twice");
+    let streams = live::Streams::default();
+    let stream = streams.own(unique("twice"));
     let connected = connect(&endpoint, &Arc::new(MemoryLeaseStore::new())).await;
     let first = open(&connected, &stream, "billing", KinesisPosition::horizon()).await;
     let second = KinesisStream::new(stream.as_str())
@@ -393,7 +397,8 @@ async fn a_seek_resubscribes_the_shard_at_the_sought_position_live() {
     let Some(endpoint) = live::url("KINESIS_TEST_ENDPOINT") else {
         return;
     };
-    let stream = unique("seek");
+    let streams = live::Streams::default();
+    let stream = streams.own(unique("seek"));
     let connected = connect(&endpoint, &Arc::new(MemoryLeaseStore::new())).await;
     let mut subscriber = open(&connected, &stream, "billing", KinesisPosition::horizon()).await;
     publish(&connected, &stream, "one").await;
@@ -422,7 +427,8 @@ async fn a_seek_after_shutdown_reports_not_connected_live() {
     let Some(endpoint) = live::url("KINESIS_TEST_ENDPOINT") else {
         return;
     };
-    let stream = unique("shutdown");
+    let streams = live::Streams::default();
+    let stream = streams.own(unique("shutdown"));
     let connected = connect(&endpoint, &Arc::new(MemoryLeaseStore::new())).await;
     let subscriber = open(&connected, &stream, "billing", KinesisPosition::horizon()).await;
     let seeker = ruststream::Seekable::seeker(&subscriber);
