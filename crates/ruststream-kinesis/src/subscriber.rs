@@ -13,7 +13,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use aws_sdk_kinesis::operation::get_records::GetRecordsError;
@@ -78,6 +78,9 @@ pub(crate) struct SeekState {
     /// and a seek through it then must fail rather than reposition readers on a closed
     /// connection.
     core: Arc<Core>,
+    /// Set when the subscription is dropped: a seeker outlives it too, and nothing is left for a
+    /// seek to move.
+    dropped: AtomicBool,
     /// The readers that can be repositioned right now, by shard id.
     shards: Mutex<HashMap<String, ShardHandle>>,
     /// The delivery generation of every shard read here. The shard's readers share it one after
@@ -114,6 +117,7 @@ impl SeekState {
     pub(crate) fn new(core: Arc<Core>) -> Self {
         Self {
             core,
+            dropped: AtomicBool::new(false),
             shards: Mutex::default(),
             gates: Mutex::default(),
             start: Mutex::default(),
@@ -125,6 +129,14 @@ impl SeekState {
             unopened: Mutex::default(),
             ends: watch::Sender::new(()),
         }
+    }
+
+    /// Whether a seek still has a subscription to move, over a connection that is still open.
+    fn ensure_seekable(&self) -> Result<(), KinesisError> {
+        if self.dropped.load(Ordering::Acquire) {
+            return Err(KinesisError::NotConnected);
+        }
+        self.core.ensure_open()
     }
 
     fn register(&self, shard: String, handle: ShardHandle) {
@@ -533,6 +545,13 @@ pub(crate) struct ShardDeliveries {
     bus: SeekBus,
 }
 
+impl Drop for ShardDeliveries {
+    fn drop(&mut self) {
+        // Runs before `rx` is dropped, so it is set by the time any reader sees the channel closed.
+        self.bus.dropped.store(true, Ordering::Release);
+    }
+}
+
 impl std::fmt::Debug for ShardDeliveries {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShardDeliveries").finish_non_exhaustive()
@@ -564,7 +583,8 @@ fn read_limit(size: NonZeroUsize) -> i32 {
 /// shard reads on from where it was. A stream-wide seek is not atomic: one shard may refuse while
 /// the others have moved, and the call returns the error.
 ///
-/// After the broker's `shutdown` every seek returns [`KinesisError::NotConnected`].
+/// After the broker's `shutdown`, and after the subscription is dropped, every seek returns
+/// [`KinesisError::NotConnected`].
 ///
 /// On a broker the test harness connected in process, the same handle re-reads that transport's
 /// retained log instead, so a handler that repositions its subscription is the same code in a
@@ -718,8 +738,8 @@ impl ShardSeeker {
 
 impl ShardSeeker {
     async fn seek(&self, to: KinesisPosition) -> Result<(), KinesisError> {
-        self.bus.core.ensure_open()?;
-        match to {
+        self.bus.ensure_seekable()?;
+        let answer = match to {
             KinesisPosition::Horizon => self.seek_stream(StreamStart::Horizon).await,
             KinesisPosition::Latest => self.seek_stream(StreamStart::Latest).await,
             KinesisPosition::Timestamp(millis) => {
@@ -728,7 +748,11 @@ impl ShardSeeker {
             KinesisPosition::Sequence { shard, sequence } => {
                 self.seek_shard(shard, ShardStart::At(sequence)).await
             }
-        }
+        };
+        // Asked again: a reader stopping under the seek leaves it unanswered, which counts as
+        // granted only while there is a next reader to come.
+        self.bus.ensure_seekable()?;
+        answer
     }
 }
 

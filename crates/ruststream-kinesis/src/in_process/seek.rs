@@ -9,6 +9,7 @@
 //!
 //! A seek, from `start_at(..)` or a handler's seek handle, is what repositions a subscription.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::task::AtomicWaker;
@@ -54,6 +55,8 @@ pub(crate) struct SeekControl {
     pending: Mutex<Option<Plan>>,
     /// Wakes the subscription's stream task after `pending` is set.
     pub(crate) waker: AtomicWaker,
+    /// Set when the subscription is dropped: nothing is left for a seek to move.
+    dropped: AtomicBool,
 }
 
 impl SeekControl {
@@ -61,6 +64,11 @@ impl SeekControl {
         self.pending
             .lock()
             .expect("kinesis in-process seek mutex poisoned")
+    }
+
+    /// Refuses every later seek.
+    pub(crate) fn close(&self) {
+        self.dropped.store(true, Ordering::Release);
     }
 
     /// Takes the reposition left for the subscription, if any.
@@ -153,10 +161,14 @@ impl LogSeeker {
     ///
     /// # Errors
     ///
-    /// Returns [`KinesisError::NotConnected`] through a handle that outlived `shutdown`, and
+    /// Returns [`KinesisError::NotConnected`] through a handle that outlived `shutdown` or its
+    /// subscription, and
     /// [`KinesisError::Read`] for a position this transport cannot address.
     pub(crate) fn seek(&self, to: &KinesisPosition) -> Result<(), KinesisError> {
         self.bus.ensure_open()?;
+        if self.control.dropped.load(Ordering::Acquire) {
+            return Err(KinesisError::NotConnected);
+        }
         let plan = self.bus.log().plan(&self.stream, to)?;
         self.control.install_seek(plan, self.bus.coordinator());
         Ok(())
