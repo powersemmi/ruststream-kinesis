@@ -25,7 +25,7 @@ use aws_sdk_kinesis::types::{
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 
-use crate::cursor::{Lineage, Reading, ShardStart, StreamStart, reopen_at, rewind_to};
+use crate::cursor::{Lineage, PassedOver, Reading, Reopened, ShardStart, StreamStart, rewind_to};
 use crate::error::{KinesisError, sdk_err};
 use crate::hold::{Hold, Polled};
 use crate::lease::{LeaseKey, SHARD_END};
@@ -124,7 +124,7 @@ pub(crate) async fn read_shard(
     gate: Arc<AtomicU64>,
     commands: mpsc::UnboundedReceiver<ShardSeek>,
     opening: Opening,
-) -> Option<ShardStart> {
+) -> Option<Reading> {
     let Opening {
         lineage,
         rewind,
@@ -136,7 +136,14 @@ pub(crate) async fn read_shard(
         bus: Arc::clone(&subscription.bus),
         shard: Arc::clone(lease.shard_shared()),
     };
-    let seeks = Seeks::new(&subscription.client, &lease, &gate, commands);
+    let seeks = Seeks::new(
+        &subscription.client,
+        subscription.store.as_ref(),
+        &lease,
+        &gate,
+        commands,
+    );
+    let reading = rewind.unwrap_or_default();
     let mut shard = ShardRead {
         seeker: KinesisSeeker::shards(Arc::clone(&subscription.bus)),
         fan_out: &fan_out,
@@ -144,11 +151,8 @@ pub(crate) async fn read_shard(
         lease: &lease,
         gate: &gate,
         seeks,
-        tracker: Arc::new(Watermark::default()),
-        reading: Reading {
-            rewind,
-            unrecorded: false,
-        },
+        tracker: reading.watermark(),
+        reading,
         keeper: LeaseKeeper::new(
             subscription.store.as_ref(),
             &lease,
@@ -179,7 +183,7 @@ pub(crate) async fn read_shard(
                     subscription.bus.owe(lease.shard());
                 }
                 let _ = subscription.out.send(Stamped::unstamped(Err(err))).await;
-                return shard.reading.rewind;
+                return Some(shard.reading);
             }
         }
     };
@@ -239,8 +243,13 @@ impl ShardRead<'_> {
         from: Option<ShardStart>,
     ) -> Result<Option<ShardStart>, KinesisError> {
         if let Some(from) = from {
-            self.reading.rewind = rewind_to(&from);
-            self.reading.unrecorded = true;
+            let store = self.subscription.store.as_ref();
+            self.reading = Reading {
+                rewind: rewind_to(&from),
+                unrecorded: true,
+                passed_over: Some(PassedOver::look(store, self.lease).await),
+            };
+            self.tracker = self.reading.watermark();
             return Ok(Some(from));
         }
         let state = self
@@ -249,17 +258,11 @@ impl ShardRead<'_> {
             .read(self.lease)
             .await
             .map_err(|e| lease_error(self.lease, e))?;
-        if state.checkpoint.as_deref() == Some(SHARD_END) {
+        let installed = self.subscription.bus.installed();
+        let Some(Reopened { start, recorded }) = self.reading.reopen(state, lineage, installed)
+        else {
             return Ok(None);
-        }
-        let recorded = state.checkpoint.is_some() || state.opened_at.is_some();
-        let start = reopen_at(
-            state.checkpoint,
-            state.opened_at,
-            self.reading.rewind.as_ref(),
-            lineage,
-            self.subscription.bus.installed(),
-        );
+        };
         self.reading.rewind = rewind_to(&start);
         self.reading.unrecorded = !recorded;
         Ok(Some(start))
@@ -305,11 +308,13 @@ impl ShardRead<'_> {
         );
         match turn.await {
             Ok(start) => {
-                self.tracker = Arc::new(Watermark::default());
+                let store = subscription.store.as_ref();
                 self.reading = Reading {
                     rewind: rewind_to(&start),
                     unrecorded: true,
+                    passed_over: Some(PassedOver::look(store, self.lease).await),
                 };
+                self.tracker = self.reading.watermark();
                 Ok(start)
             }
             Err(Halt::Closed) => Err(Stop::Closed),
@@ -408,13 +413,14 @@ impl ShardRead<'_> {
         moved: Moved,
         landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
     ) -> ShardStart {
-        self.tracker = Arc::new(Watermark::default());
         // A sought position is a reading of its own: its first record becomes the place the
         // shard's next owner opens at.
         self.reading = Reading {
             rewind: rewind_to(&moved.start),
             unrecorded: true,
+            passed_over: Some(moved.passed_over),
         };
+        self.tracker = self.reading.watermark();
         if let Some(hold) = &mut self.hold {
             hold.sought(&moved.start);
         }
@@ -762,7 +768,7 @@ impl ShardRead<'_> {
     }
 
     /// Hands the shard back as `stop` requires, and says where its next reader opens.
-    async fn stopped(self, stop: Stop) -> Option<ShardStart> {
+    async fn stopped(self, stop: Stop) -> Option<Reading> {
         let (store, owner) = (&self.subscription.store, &self.subscription.owner);
         match stop {
             Stop::Closed | Stop::Gone => {
@@ -773,9 +779,9 @@ impl ShardRead<'_> {
                 let _ = store.release(self.lease, owner).await;
                 // Its next reader would otherwise open at the tip and skip what this one read and
                 // left unsettled.
-                self.reading.rewind
+                Some(self.reading)
             }
-            Stop::Fenced => self.reading.rewind,
+            Stop::Fenced => Some(self.reading),
             Stop::Finished => None,
         }
     }
@@ -815,7 +821,7 @@ fn starting_position(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicI32, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize};
 
     use aws_config::{BehaviorVersion, SdkConfig};
     use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
@@ -846,6 +852,12 @@ mod tests {
         inner: MemoryLeaseStore,
         renewals: AtomicUsize,
         releases: AtomicUsize,
+        /// Set, the next first record of a reading is refused as if the lease were gone.
+        refuse_opening: AtomicBool,
+        /// Set, the next checkpoint write is refused as if the lease were gone.
+        refuse_checkpoint: AtomicBool,
+        /// Set, the next renewal is refused as if the lease were gone.
+        lose_lease: AtomicBool,
     }
 
     impl LeaseStore for Counted {
@@ -865,6 +877,9 @@ mod tests {
             ttl: Duration,
         ) -> BoxFuture<'a, Result<bool, LeaseError>> {
             self.renewals.fetch_add(1, Ordering::Relaxed);
+            if self.lose_lease.swap(false, Ordering::Relaxed) {
+                return Box::pin(async { Ok(false) });
+            }
             self.inner.renew(key, owner, ttl)
         }
 
@@ -874,6 +889,9 @@ mod tests {
             owner: &'a str,
             sequence: &'a str,
         ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+            if self.refuse_checkpoint.swap(false, Ordering::Relaxed) {
+                return Box::pin(async { Ok(false) });
+            }
             self.inner.checkpoint(key, owner, sequence)
         }
 
@@ -883,6 +901,9 @@ mod tests {
             owner: &'a str,
             sequence: &'a str,
         ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+            if self.refuse_opening.swap(false, Ordering::Relaxed) {
+                return Box::pin(async { Ok(false) });
+            }
             self.inner.record_opened_at(key, owner, sequence)
         }
 
@@ -912,14 +933,26 @@ mod tests {
         key: Arc<LeaseKey>,
         deliveries: mpsc::Receiver<Stamped>,
         seeks: mpsc::UnboundedSender<ShardSeek>,
-        task: JoinHandle<Option<ShardStart>>,
+        task: JoinHandle<Option<Reading>>,
     }
 
     impl Reader {
         /// Starts the reader with a delivery channel of `capacity`, on a shard opened at the tip.
         async fn start(responses: Vec<ReplayEvent>, capacity: usize) -> Self {
-            let replay = StaticReplayClient::new(responses);
             let store = Arc::new(Counted::default());
+            Self::over(store, None, None, responses, capacity).await
+        }
+
+        /// As [`Reader::start`], over `store`, with what the shard's previous reader left and
+        /// the position it opens at, if it is given one.
+        async fn over(
+            store: Arc<Counted>,
+            rewind: Option<Reading>,
+            from: Option<ShardStart>,
+            responses: Vec<ReplayEvent>,
+            capacity: usize,
+        ) -> Self {
+            let replay = StaticReplayClient::new(responses);
             let key = Arc::new(LeaseKey::new(Arc::from("orders"), SHARD));
             assert!(
                 store
@@ -965,8 +998,8 @@ mod tests {
                 seek_rx,
                 Opening {
                     lineage: Lineage::Opens,
-                    rewind: None,
-                    from: None,
+                    rewind,
+                    from,
                     hold: None,
                     started: None,
                 },
@@ -1000,7 +1033,7 @@ mod tests {
 
         /// What the reader returned, which a reader stuck in a loop never does: the clock is
         /// paused, so the bound costs no wall time.
-        async fn finished(&mut self) -> Option<ShardStart> {
+        async fn finished(&mut self) -> Option<Reading> {
             tokio::time::timeout(Duration::from_secs(600), &mut self.task)
                 .await
                 .expect("the reader ends within ten minutes")
@@ -1020,6 +1053,156 @@ mod tests {
         }
     }
 
+    /// A store whose row for the shard holds the checkpoint of an earlier run.
+    async fn run_before() -> Arc<Counted> {
+        let store = Arc::new(Counted::default());
+        let key = LeaseKey::new(Arc::from("orders"), SHARD);
+        let minute = Duration::from_mins(1);
+        assert!(store.acquire(&key, OWNER, minute).await.expect("acquire"));
+        let written = store.checkpoint(&key, OWNER, "300").await;
+        assert!(written.expect("checkpoint"));
+        store
+    }
+
+    /// Seeks a reader to the horizon before it subscribes.
+    fn seek_to_horizon(reader: &Reader) {
+        let (done, _landed) = oneshot::channel();
+        let start = ShardStart::Stream(StreamStart::Horizon);
+        let sent = reader.seeks.send(ShardSeek { start, done });
+        assert!(sent.is_ok(), "the reader takes seeks");
+    }
+
+    /// Two records up to exactly the checkpoint of the earlier run, then as many refusals as a
+    /// reader takes to give up.
+    fn up_to_the_old_checkpoint() -> Vec<ReplayEvent> {
+        let event = Frame::Event(&[("101", "a"), ("300", "b")], Some("300"));
+        let mut responses = vec![subscription(&[event])];
+        responses.extend((0..=MAX_FAILURES).map(|_| refused("InternalFailureException")));
+        responses
+    }
+
+    /// Where the reader after `left` asks to read.
+    async fn goes_on_at(store: Arc<Counted>, left: Option<Reading>) -> Vec<String> {
+        let responses = vec![subscription(&[Frame::Event(&[], None)])];
+        let mut next = Reader::over(store, left, None, responses, 8).await;
+        next.finished().await;
+        starting_positions(&next.replay)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sought_reading_that_writes_the_old_checkpoint_again_goes_on_after_it() {
+        let store = run_before().await;
+        let mut responses = vec![granted()];
+        responses.extend(up_to_the_old_checkpoint());
+        let mut first = Reader::over(Arc::clone(&store), None, None, responses, 8).await;
+        seek_to_horizon(&first);
+        assert_eq!(first.ack_next().await, b"a");
+        assert_eq!(first.ack_next().await, b"b");
+        while first.deliveries.recv().await.is_some() {}
+        let left = first.finished().await;
+
+        assert_eq!(goes_on_at(store, left).await, ["AFTER_SEQUENCE_NUMBER 300"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_started_reading_that_writes_the_old_checkpoint_again_goes_on_after_it() {
+        let store = run_before().await;
+        let start = Some(ShardStart::Stream(StreamStart::Horizon));
+        let responses = up_to_the_old_checkpoint();
+        let mut first = Reader::over(Arc::clone(&store), None, start, responses, 8).await;
+        first.ack_next().await;
+        first.ack_next().await;
+        while first.deliveries.recv().await.is_some() {}
+        let left = first.finished().await;
+
+        assert_eq!(goes_on_at(store, left).await, ["AFTER_SEQUENCE_NUMBER 300"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reading_that_wrote_the_old_checkpoint_keeps_it_after_a_lost_lease() {
+        let store = run_before().await;
+        let event = Frame::Event(&[("101", "a"), ("300", "b")], Some("300"));
+        let mut responses = vec![granted(), subscription(&[event])];
+        responses.extend((0..3).map(|_| subscription(&[Frame::Event(&[], Some("300"))])));
+        let mut first = Reader::over(Arc::clone(&store), None, None, responses, 8).await;
+        seek_to_horizon(&first);
+        first.ack_next().await;
+        first.ack_next().await;
+        store.lose_lease.store(true, Ordering::Relaxed);
+        let left = first.finished().await;
+
+        assert_eq!(goes_on_at(store, left).await, ["AFTER_SEQUENCE_NUMBER 300"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_checkpoint_leaves_the_next_reader_at_the_position() {
+        let store = run_before().await;
+        store.refuse_checkpoint.store(true, Ordering::Relaxed);
+        let mut responses = vec![granted()];
+        responses.extend(up_to_the_old_checkpoint());
+        let mut first = Reader::over(Arc::clone(&store), None, None, responses, 8).await;
+        seek_to_horizon(&first);
+        first.ack_next().await;
+        while first.deliveries.recv().await.is_some() {}
+        let left = first.finished().await;
+
+        assert_eq!(goes_on_at(store, left).await, ["TRIM_HORIZON"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reader_after_one_that_gave_up_keeps_the_position() {
+        let store = run_before().await;
+        let mut responses = vec![granted()];
+        responses.extend((0..=MAX_FAILURES).map(|_| refused("InternalFailureException")));
+        let mut first = Reader::over(Arc::clone(&store), None, None, responses, 8).await;
+        seek_to_horizon(&first);
+        while first.deliveries.recv().await.is_some() {}
+        let left = first.finished().await;
+
+        let responses = vec![subscription(&[Frame::Event(&[], None)])];
+        let mut next = Reader::over(store, left, None, responses, 8).await;
+        next.finished().await;
+
+        assert_eq!(starting_positions(&next.replay), ["TRIM_HORIZON"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reader_after_one_given_a_start_keeps_it() {
+        let store = run_before().await;
+        let responses: Vec<_> = (0..=MAX_FAILURES)
+            .map(|_| refused("InternalFailureException"))
+            .collect();
+        let start = Some(ShardStart::Stream(StreamStart::Horizon));
+        let mut first = Reader::over(Arc::clone(&store), None, start, responses, 8).await;
+        while first.deliveries.recv().await.is_some() {}
+        let left = first.finished().await;
+
+        let responses = vec![subscription(&[Frame::Event(&[], None)])];
+        let mut next = Reader::over(store, left, None, responses, 8).await;
+        next.finished().await;
+
+        assert_eq!(starting_positions(&next.replay), ["TRIM_HORIZON"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reader_after_one_that_lost_its_lease_keeps_the_position() {
+        let store = run_before().await;
+        store.refuse_opening.store(true, Ordering::Relaxed);
+        let responses = vec![
+            granted(),
+            subscription(&[Frame::Event(&[("101", "a")], Some("101"))]),
+        ];
+        let mut first = Reader::over(Arc::clone(&store), None, None, responses, 8).await;
+        seek_to_horizon(&first);
+        let left = first.finished().await;
+
+        let responses = vec![subscription(&[Frame::Event(&[], None)])];
+        let mut next = Reader::over(store, left, None, responses, 8).await;
+        next.finished().await;
+
+        assert_eq!(starting_positions(&next.replay), ["TRIM_HORIZON"]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_subscription_the_service_ends_is_renewed_after_its_continuation() {
         let started = Instant::now();
@@ -1033,7 +1216,7 @@ mod tests {
         .await;
         assert_eq!(reader.ack_next().await, b"a");
         assert_eq!(reader.ack_next().await, b"b");
-        assert_eq!(reader.finished().await, None);
+        assert!(reader.finished().await.is_none());
         assert_eq!(
             starting_positions(&reader.replay),
             ["LATEST", "AFTER_SEQUENCE_NUMBER 101"]
@@ -1061,7 +1244,7 @@ mod tests {
         );
         let message = KinesisMessage::open(stamped.item.expect("a record"), NoOp);
         message.ack().await.expect("the ack checkpoints");
-        assert_eq!(reader.finished().await, None);
+        assert!(reader.finished().await.is_none());
         assert_eq!(reader.checkpoint().await.as_deref(), Some(SHARD_END));
         assert_eq!(
             reader.releases(),
@@ -1081,7 +1264,7 @@ mod tests {
             8,
         )
         .await;
-        assert_eq!(reader.finished().await, None);
+        assert!(reader.finished().await.is_none());
         assert_eq!(starting_positions(&reader.replay), ["LATEST", "LATEST"]);
         assert_eq!(started.elapsed(), RESUBSCRIBE_GAP);
     }
@@ -1097,7 +1280,7 @@ mod tests {
             8,
         )
         .await;
-        assert_eq!(reader.finished().await, None);
+        assert!(reader.finished().await.is_none());
         assert_eq!(started.elapsed(), LIMIT_PAUSE);
         assert!(
             reader.deliveries.try_recv().is_err(),
@@ -1119,7 +1302,7 @@ mod tests {
         )
         .await;
         assert_eq!(reader.ack_next().await, b"a");
-        assert_eq!(reader.finished().await, None);
+        assert!(reader.finished().await.is_none());
         assert_eq!(
             starting_positions(&reader.replay),
             ["LATEST", "AFTER_SEQUENCE_NUMBER 101"]
@@ -1138,7 +1321,7 @@ mod tests {
             matches!(reported.item, Err(KinesisError::Read { .. })),
             "a read error naming the stream and the shard"
         );
-        assert_eq!(reader.finished().await, None);
+        assert!(reader.finished().await.is_none());
         assert_eq!(reader.releases(), 1);
         assert_eq!(
             starting_positions(&reader.replay).len(),
@@ -1157,7 +1340,7 @@ mod tests {
             8,
         )
         .await;
-        assert_eq!(reader.finished().await, None);
+        assert!(reader.finished().await.is_none());
         assert_eq!(starting_positions(&reader.replay), ["LATEST", "LATEST"]);
     }
 
@@ -1219,7 +1402,7 @@ mod tests {
             .expect("the seek is answered")
             .expect("the seek lands");
         assert_eq!(reader.ack_next().await, b"z");
-        assert_eq!(reader.finished().await, None);
+        assert!(reader.finished().await.is_none());
         assert_eq!(
             starting_positions(&reader.replay),
             ["LATEST", "TRIM_HORIZON"]
@@ -1345,6 +1528,6 @@ mod tests {
         for expected in [b"a", b"b", b"c"] {
             assert_eq!(reader.ack_next().await, expected);
         }
-        assert_eq!(reader.finished().await, None);
+        assert!(reader.finished().await.is_none());
     }
 }

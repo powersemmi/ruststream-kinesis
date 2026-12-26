@@ -201,6 +201,7 @@ impl Hold {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use aws_config::{BehaviorVersion, Region, SdkConfig};
@@ -271,15 +272,40 @@ mod tests {
             .expect("a response builds")
     }
 
-    /// What a fan-out subscription over `store` delivers from the horizon, up to the child.
-    async fn replayed(store: &Arc<MemoryLeaseStore>) -> Vec<String> {
+    /// What a fan-out subscription over `store` delivers from the horizon, up to the child, when
+    /// the service refuses the `refusals` subscriptions the child makes after its turn.
+    async fn replayed(store: &Arc<MemoryLeaseStore>, refusals: usize) -> Vec<String> {
+        let horizons = AtomicUsize::new(0);
         let config = SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
             .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
                 "test", "test", None, None, "test",
             )))
-            .http_client(infallible_client_fn(|request| answer(&request)))
+            .http_client(infallible_client_fn(move |request| {
+                let body = request.body().bytes().expect("a JSON request");
+                let child =
+                    String::from_utf8_lossy(body).contains(r#""ShardId":"shardId-000000000001""#);
+                let subscribes = request.headers()["x-amz-target"]
+                    .to_str()
+                    .expect("a target is text")
+                    .ends_with("SubscribeToShard");
+                // The child's first subscription at the horizon lands the seek; its turn comes
+                // after it.
+                let at_horizon = String::from_utf8_lossy(body).contains("TRIM_HORIZON");
+                if child
+                    && subscribes
+                    && at_horizon
+                    && (1..=refusals).contains(&horizons.fetch_add(1, Ordering::Relaxed))
+                {
+                    return http::Response::builder()
+                        .status(400)
+                        .header("content-type", "application/x-amz-json-1.1")
+                        .body(SdkBody::from(r#"{"__type":"InvalidArgumentException"}"#))
+                        .expect("a response builds");
+                }
+                answer(&request)
+            }))
             .build();
         let runtime = Handle::current();
         let core = Arc::new(Core {
@@ -315,7 +341,7 @@ mod tests {
             let Ok(Some(delivery)) = timeout(Duration::from_secs(60), stream.next()).await else {
                 break;
             };
-            let delivery = delivery.expect("a delivery");
+            let Ok(delivery) = delivery else { continue };
             seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
             delivery.ack().await.expect("the checkpoint is written");
         }
@@ -327,13 +353,31 @@ mod tests {
         let store = Arc::new(MemoryLeaseStore::default());
         let expected = ["parent-1", "parent-2", "parent-3", "child-1"];
 
-        assert_eq!(replayed(&store).await, expected);
+        assert_eq!(replayed(&store, 0).await, expected);
         let parent = LeaseKey::new("orders", PARENT);
         let finished = store.read(&parent).await.expect("the store answers");
         assert_eq!(finished.checkpoint.as_deref(), Some(SHARD_END));
         // Again over the same leases: the finished parent and the child's checkpoint give way to
         // the position.
         tokio::time::advance(Duration::from_mins(1)).await;
-        assert_eq!(replayed(&store).await, expected);
+        assert_eq!(replayed(&store, 0).await, expected);
+    }
+
+    /// The child's row holds a checkpoint of an earlier run, its turn opens it at the position,
+    /// and its reader gives up before it reads anything: the next one keeps the position.
+    #[tokio::test(start_paused = true)]
+    async fn a_fan_out_child_whose_reader_gave_up_after_its_turn_keeps_the_position() {
+        let store = Arc::new(MemoryLeaseStore::default());
+        let child = LeaseKey::new("orders", "shardId-000000000001");
+        let minute = Duration::from_mins(1);
+        assert!(store.acquire(&child, "b", minute).await.expect("acquire"));
+        let written = store.checkpoint(&child, "b", "99").await;
+        assert!(written.expect("checkpoint"));
+        store.release(&child, "b").await.expect("release");
+
+        // As many refusals as the reader gives up after.
+        let seen = replayed(&store, 11).await;
+
+        assert_eq!(seen.last().map(String::as_str), Some("child-1"), "{seen:?}");
     }
 }

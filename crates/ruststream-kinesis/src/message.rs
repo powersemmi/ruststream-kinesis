@@ -354,7 +354,12 @@ impl<Env> KinesisMessage<Env> {
             // A fenced checkpoint (another owner took the shard) is fine: the record was
             // handled, and the new owner replays from its checkpoint, which at-least-once
             // permits.
-            Ok(_) => Ok(()),
+            Ok(written) => {
+                if written {
+                    tracker.checkpoint_written();
+                }
+                Ok(())
+            }
             Err(err) => Err(AckError::Broker(err)),
         }
     }

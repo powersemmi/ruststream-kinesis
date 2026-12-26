@@ -45,7 +45,7 @@ pub(crate) fn read_again(listed: &[Shard], taken: &HashMap<String, bool>) -> Has
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
     use aws_config::{BehaviorVersion, Region, SdkConfig};
@@ -58,7 +58,7 @@ mod tests {
     use ruststream::{IncomingMessage, Seekable, Seeker, Settle, Subscriber};
     use serde_json::{Value, json};
     use tokio::runtime::Handle;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::{Instant, sleep, timeout};
 
     use crate::broker::Core;
     use crate::claim::ReadStreams;
@@ -833,6 +833,646 @@ mod tests {
         published.store(true, Ordering::Relaxed);
         // The other instance finishes the parent.
         sleep(Duration::from_secs(10)).await;
+        left(&store, "p", Some(SHARD_END)).await;
+
+        let mut seen = Vec::new();
+        while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
+            let delivery = delivery.expect("a delivery");
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            delivery.ack().await.expect("the checkpoint is written");
+        }
+        assert_eq!(seen, ["c-new"]);
+    }
+
+    fn json_response(status: u16, body: &Value) -> http::Response<SdkBody> {
+        http::Response::builder()
+            .status(status)
+            .header("content-type", "application/x-amz-json-1.1")
+            .body(SdkBody::from(body.to_string()))
+            .expect("a response builds")
+    }
+
+    /// A subscription over `store`, answered by `service`.
+    async fn opened<Store: LeaseStore + 'static>(
+        store: &Arc<Store>,
+        service: impl Fn(http::Request<SdkBody>) -> http::Response<SdkBody> + Send + Sync + 'static,
+    ) -> KinesisSubscriber<NoOp> {
+        let config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "test", "test", None, None, "test",
+            )))
+            .http_client(infallible_client_fn(service))
+            .build();
+        let runtime = Handle::current();
+        let core = Arc::new(Core {
+            client: RuntimeClients::homed(config, Overrides::default(), &runtime),
+            store: Arc::clone(store) as Arc<dyn LeaseStore>,
+            owner: "instance-a".to_owned(),
+            closed: false.into(),
+            runtime,
+        });
+        let claim = Arc::new(ReadStreams::default())
+            .claim("orders")
+            .expect("the stream is free");
+        KinesisSubscriber::open(&core, KinesisStream::new("orders"), claim, NoOp).await
+    }
+
+    /// The answers for one open shard `s` of four records, one to a read: an iterator names how
+    /// many are read. `fault` answers a read instead when it has something to say.
+    fn four_records(
+        request: &http::Request<SdkBody>,
+        fault: impl FnOnce(usize) -> Option<&'static str>,
+    ) -> http::Response<SdkBody> {
+        let target = request.headers()["x-amz-target"]
+            .to_str()
+            .expect("a target is text");
+        let body: Value = serde_json::from_slice(request.body().bytes().expect("a JSON request"))
+            .expect("a request is JSON");
+        if target.ends_with("ListShards") {
+            let open = listed(&shard("s", &[], false, &[]), false);
+            return json_response(200, &json!({ "Shards": [open] }));
+        }
+        if target.ends_with("GetShardIterator") {
+            let sequence = || {
+                let sequence = body["StartingSequenceNumber"].as_str();
+                sequence.expect("a sequence").parse::<usize>()
+            };
+            let read = match body["ShardIteratorType"].as_str() {
+                Some("AT_SEQUENCE_NUMBER") => sequence().expect("a number") - 1,
+                Some("AFTER_SEQUENCE_NUMBER") => sequence().expect("a number"),
+                _ => 0,
+            };
+            return json_response(200, &json!({ "ShardIterator": read.to_string() }));
+        }
+        let read: usize = body["ShardIterator"]
+            .as_str()
+            .and_then(|read| read.parse().ok())
+            .expect("an iterator");
+        if let Some(error) = fault(read) {
+            return json_response(400, &json!({ "__type": error }));
+        }
+        let records: Vec<Value> = (read + 1..=4)
+            .take(1)
+            .map(|sequence| {
+                json!({
+                    "SequenceNumber": sequence.to_string(),
+                    "Data": base64::encode(sequence.to_string()),
+                    "PartitionKey": "k",
+                })
+            })
+            .collect();
+        let next = (read + records.len()).to_string();
+        json_response(
+            200,
+            &json!({ "Records": records, "NextShardIterator": next }),
+        )
+    }
+
+    /// What a subscription sought to the horizon delivers before it goes quiet, past the errors
+    /// it reports on the way.
+    async fn rebuilt(mut subscriber: KinesisSubscriber<NoOp>) -> Vec<String> {
+        subscriber
+            .seeker()
+            .seek(KinesisPosition::horizon())
+            .await
+            .expect("the horizon is granted");
+        let mut seen = Vec::new();
+        let mut stream = std::pin::pin!(subscriber.stream());
+        while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
+            let Ok(delivery) = delivery else { continue };
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            delivery.ack().await.expect("the checkpoint is written");
+        }
+        seen
+    }
+
+    /// The row an earlier run left behind: nobody holds it, and its checkpoint is at `3`.
+    async fn run_before() -> Arc<MemoryLeaseStore> {
+        let store = Arc::new(MemoryLeaseStore::default());
+        left(&store, "s", Some("3")).await;
+        store
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_iterator_that_expires_before_the_first_record_keeps_the_position() {
+        let expired = AtomicBool::new(false);
+        let subscriber = opened(&run_before().await, move |request| {
+            four_records(&request, |read| {
+                (read == 0 && !expired.swap(true, Ordering::Relaxed))
+                    .then_some("ExpiredIteratorException")
+            })
+        })
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    /// Longer than the reader retries for, so it gives up and the shard gets another one.
+    const OUTAGE: Duration = Duration::from_secs(15);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_gave_up_before_the_first_record_keeps_the_position() {
+        let began = Instant::now();
+        let subscriber = opened(&run_before().await, move |request| {
+            four_records(&request, |_| {
+                (began.elapsed() < OUTAGE).then_some("InvalidArgumentException")
+            })
+        })
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    /// Another instance held the shard while this one was out, and moved its checkpoint on.
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_moved_by_another_instance_wins_over_the_position() {
+        let store = run_before().await;
+        let (row, began) = (Arc::clone(&store), Instant::now());
+        let moved = AtomicBool::new(false);
+        let subscriber = opened(&store, move |request| {
+            four_records(&request, |read| {
+                let out = began.elapsed() < OUTAGE;
+                // A read at the sought position: the reading has seen the row by now.
+                if out && read == 0 && !moved.swap(true, Ordering::Relaxed) {
+                    let row = Arc::clone(&row);
+                    // The reader holds the lease, so the write goes under its name.
+                    tokio::spawn(async move {
+                        let key = LeaseKey::new("orders", "s");
+                        row.checkpoint(&key, "instance-a", "2").await
+                    });
+                }
+                out.then_some("InvalidArgumentException")
+            })
+        })
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["3", "4"]);
+    }
+
+    /// A finished shard is read again, the reader gives up, and the next one's iterator expires
+    /// before it hands anything out. The row still calls the shard finished, which is not this
+    /// reading's word.
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_shard_read_again_outlives_a_reader_that_gave_up_and_an_expired_iterator() {
+        let store = Arc::new(MemoryLeaseStore::default());
+        left(&store, "s", Some(SHARD_END)).await;
+        let reads = AtomicUsize::new(0);
+        let subscriber = opened(&store, move |request| {
+            four_records(&request, |_| match reads.fetch_add(1, Ordering::Relaxed) {
+                // As many failures as the reader gives up after.
+                0..=10 => Some("InvalidArgumentException"),
+                11 => Some("ExpiredIteratorException"),
+                _ => None,
+            })
+        })
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    /// The answers for a closed shard `p` of one record and its child `c` of two, whose first
+    /// reads fail as often as a reader takes to give up.
+    fn parent_and_child(
+        fault: impl Fn(&str, usize) -> Option<&'static str> + Send + Sync + 'static,
+    ) -> impl Fn(http::Request<SdkBody>) -> http::Response<SdkBody> + Send + Sync + 'static {
+        move |request| {
+            let target = request.headers()["x-amz-target"]
+                .to_str()
+                .expect("a target is text");
+            let body: Value =
+                serde_json::from_slice(request.body().bytes().expect("a JSON request"))
+                    .expect("a request is JSON");
+            if target.ends_with("ListShards") {
+                let parent = listed(&shard("p", &[], true, &[]), true);
+                let child = listed(&shard("c", &["p"], false, &[]), false);
+                return json_response(200, &json!({ "Shards": [parent, child] }));
+            }
+            if target.ends_with("GetShardIterator") {
+                let id = body["ShardId"].as_str().expect("a shard id");
+                let after = body["StartingSequenceNumber"].as_str();
+                let read = after.map_or(0, |sequence| sequence.parse().expect("a number"));
+                let iterator = format!("{id}:{read}");
+                return json_response(200, &json!({ "ShardIterator": iterator }));
+            }
+            let iterator = body["ShardIterator"].as_str().expect("an iterator");
+            let (id, read) = iterator.split_once(':').expect("a shard and a count");
+            let read: usize = read.parse().expect("a count");
+            if let Some(error) = fault(id, read) {
+                return json_response(400, &json!({ "__type": error }));
+            }
+            let held = if id == "p" { 1 } else { 2 };
+            let records: Vec<Value> = (read + 1..=held)
+                .take(1)
+                .map(|sequence| {
+                    json!({
+                        "SequenceNumber": sequence.to_string(),
+                        "Data": base64::encode(format!("{id}{sequence}")),
+                        "PartitionKey": "k",
+                    })
+                })
+                .collect();
+            if id == "p" {
+                return json_response(200, &json!({ "Records": records }));
+            }
+            let next = format!("{id}:{}", read + records.len());
+            json_response(
+                200,
+                &json!({ "Records": records, "NextShardIterator": next }),
+            )
+        }
+    }
+
+    /// The child's first eleven reads fail, as often as a reader takes to give up.
+    fn child_fails_at_first() -> impl Fn(&str, usize) -> Option<&'static str> + Send + Sync {
+        let reads = AtomicUsize::new(0);
+        move |id, _| {
+            (id == "c" && reads.fetch_add(1, Ordering::Relaxed) <= 10)
+                .then_some("InvalidArgumentException")
+        }
+    }
+
+    /// A child that lost its lease while it waited opens at the position when it is taken again,
+    /// with nothing left of the reader before: the row's checkpoint is still an earlier run's.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_taken_again_after_losing_its_lease_in_the_wait_keeps_the_position() {
+        let row = Arc::new(MemoryLeaseStore::default());
+        left(&row, "c", Some("1")).await;
+        let store = Arc::new(Refusing {
+            renewal: AtomicBool::new(true),
+            // Another instance holds the parent for one listing, so the child waits for it.
+            held: AtomicUsize::new(1),
+            ..Refusing::over(row)
+        });
+        let subscriber = opened(&store, parent_and_child(child_fails_at_first())).await;
+
+        assert_eq!(rebuilt(subscriber).await, ["p1", "c1", "c2"]);
+    }
+
+    /// A child that waited for its parent opens at the position whatever its row says, so the
+    /// checkpoint there is an earlier run's for its next reader too.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_whose_reader_gave_up_after_its_turn_keeps_the_position() {
+        let store = Arc::new(MemoryLeaseStore::default());
+        left(&store, "c", Some("1")).await;
+        let subscriber = opened(&store, parent_and_child(child_fails_at_first())).await;
+
+        assert_eq!(rebuilt(subscriber).await, ["p1", "c1", "c2"]);
+    }
+
+    /// A store that answers, once each, the first record of a reading or a renewal as if the
+    /// lease were gone.
+    struct Refusing {
+        store: Arc<MemoryLeaseStore>,
+        refused: AtomicBool,
+        renewal: AtomicBool,
+        /// How many takes of `p` find its lease held by another instance.
+        held: AtomicUsize,
+        /// How many of the next checkpoint writes are refused.
+        unwritten: AtomicUsize,
+        /// The checkpoint writes answered for a shard other than `p`, refused ones included.
+        writes: AtomicUsize,
+    }
+
+    impl Refusing {
+        /// Over `store`, refusing nothing.
+        fn over(store: Arc<MemoryLeaseStore>) -> Self {
+            Self {
+                store,
+                refused: AtomicBool::new(true),
+                renewal: AtomicBool::new(false),
+                held: AtomicUsize::new(0),
+                unwritten: AtomicUsize::new(0),
+                writes: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl LeaseStore for Refusing {
+        fn acquire<'a>(
+            &'a self,
+            key: &'a LeaseKey,
+            owner: &'a str,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+            if key.shard() == "p" && self.held.load(Ordering::Relaxed) > 0 {
+                self.held.fetch_sub(1, Ordering::Relaxed);
+                return Box::pin(async { Ok(false) });
+            }
+            self.store.acquire(key, owner, ttl)
+        }
+
+        fn renew<'a>(
+            &'a self,
+            key: &'a LeaseKey,
+            owner: &'a str,
+            ttl: Duration,
+        ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+            if key.shard() != "p" && self.renewal.swap(false, Ordering::Relaxed) {
+                return Box::pin(async { Ok(false) });
+            }
+            self.store.renew(key, owner, ttl)
+        }
+
+        fn checkpoint<'a>(
+            &'a self,
+            key: &'a LeaseKey,
+            owner: &'a str,
+            sequence: &'a str,
+        ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+            Box::pin(async move {
+                let refused = self.unwritten.load(Ordering::Relaxed);
+                let written = if refused > 0 {
+                    self.unwritten.store(refused - 1, Ordering::Relaxed);
+                    Ok(false)
+                } else {
+                    self.store.checkpoint(key, owner, sequence).await
+                };
+                if key.shard() != "p" {
+                    self.writes.fetch_add(1, Ordering::Relaxed);
+                }
+                written
+            })
+        }
+
+        fn record_opened_at<'a>(
+            &'a self,
+            key: &'a LeaseKey,
+            owner: &'a str,
+            sequence: &'a str,
+        ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+            if !self.refused.swap(true, Ordering::Relaxed) {
+                return Box::pin(async { Ok(false) });
+            }
+            self.store.record_opened_at(key, owner, sequence)
+        }
+
+        fn read<'a>(&'a self, key: &'a LeaseKey) -> BoxFuture<'a, Result<LeaseState, LeaseError>> {
+            self.store.read(key)
+        }
+
+        fn release<'a>(
+            &'a self,
+            key: &'a LeaseKey,
+            owner: &'a str,
+        ) -> BoxFuture<'a, Result<(), LeaseError>> {
+            self.store.release(key, owner)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_lost_its_lease_keeps_the_position() {
+        let store = Arc::new(Refusing {
+            refused: AtomicBool::new(false),
+            ..Refusing::over(run_before().await)
+        });
+        let subscriber = opened(&store, |request| four_records(&request, |_| None)).await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    // A reading from the beginning settles up to exactly the checkpoint the earlier run left and
+    // writes it: the row looks as it did, and it is this reading's now.
+
+    #[tokio::test(start_paused = true)]
+    async fn an_iterator_that_expires_after_the_old_checkpoint_is_written_again_goes_on_after_it() {
+        let store = Arc::new(Refusing::over(run_before().await));
+        let (row, expired) = (Arc::clone(&store), AtomicBool::new(false));
+        let subscriber = opened(&store, move |request| {
+            four_records(&request, |read| {
+                if read != 3 || expired.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if row.writes.load(Ordering::Relaxed) < 3 {
+                    return Some("ProvisionedThroughputExceededException");
+                }
+                expired.store(true, Ordering::Relaxed);
+                Some("ExpiredIteratorException")
+            })
+        })
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_gives_up_after_the_old_checkpoint_is_written_again_goes_on_after_it() {
+        let store = Arc::new(Refusing::over(run_before().await));
+        let (row, began) = (Arc::clone(&store), OnceLock::new());
+        let subscriber = opened(&store, move |request| {
+            four_records(&request, |read| {
+                if read != 3 {
+                    return None;
+                }
+                if row.writes.load(Ordering::Relaxed) < 3 {
+                    return Some("ProvisionedThroughputExceededException");
+                }
+                (began.get_or_init(Instant::now).elapsed() < OUTAGE)
+                    .then_some("InvalidArgumentException")
+            })
+        })
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_lost_after_the_old_checkpoint_is_written_again_goes_on_after_it() {
+        let store = Arc::new(Refusing::over(run_before().await));
+        let (row, lost) = (Arc::clone(&store), AtomicBool::new(false));
+        let subscriber = opened(&store, move |request| {
+            four_records(&request, |read| {
+                if read != 3 {
+                    return None;
+                }
+                let written = row.writes.load(Ordering::Relaxed) >= 3;
+                if written && !lost.swap(true, Ordering::Relaxed) {
+                    row.renewal.store(true, Ordering::Relaxed);
+                }
+                (!written || row.renewal.load(Ordering::Relaxed))
+                    .then_some("ProvisionedThroughputExceededException")
+            })
+        })
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
+    }
+
+    /// A child that waited for its parent writes its row's old checkpoint again after its turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_that_writes_the_old_checkpoint_again_after_its_turn_goes_on_after_it() {
+        let row = Arc::new(MemoryLeaseStore::default());
+        left(&row, "c", Some("1")).await;
+        let store = Arc::new(Refusing::over(row));
+        let (writes, began) = (Arc::clone(&store), OnceLock::new());
+        let subscriber = opened(
+            &store,
+            parent_and_child(move |id, read| {
+                if id != "c" || read != 1 {
+                    return None;
+                }
+                if writes.writes.load(Ordering::Relaxed) < 1 {
+                    return Some("ProvisionedThroughputExceededException");
+                }
+                (began.get_or_init(Instant::now).elapsed() < OUTAGE)
+                    .then_some("InvalidArgumentException")
+            }),
+        )
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["p1", "c1", "c2"]);
+    }
+
+    /// The write of a settlement was refused, so the row is still an earlier run's: going by it
+    /// would skip the records between.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_checkpoint_does_not_make_the_old_row_this_readings() {
+        let store = Arc::new(Refusing {
+            unwritten: AtomicUsize::new(1),
+            ..Refusing::over(run_before().await)
+        });
+        let (row, expired) = (Arc::clone(&store), AtomicBool::new(false));
+        let subscriber = opened(&store, move |request| {
+            four_records(&request, |read| {
+                if read != 1 || expired.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if row.writes.load(Ordering::Relaxed) < 1 {
+                    return Some("ProvisionedThroughputExceededException");
+                }
+                expired.store(true, Ordering::Relaxed);
+                Some("ExpiredIteratorException")
+            })
+        })
+        .await;
+
+        assert_eq!(rebuilt(subscriber).await, ["1", "1", "2", "3", "4"]);
+    }
+
+    /// What a shard of four records, checkpointed at the third, delivers from the horizon when the
+    /// iterator that has read `expires_at` of them expires once.
+    async fn replayed_past_an_expiry(expires_at: usize) -> Vec<String> {
+        let store = Arc::new(MemoryLeaseStore::default());
+        left(&store, "s", Some("3")).await;
+        let expired = AtomicBool::new(false);
+        // Four records, one to a read. The iterator names how many are read.
+        let mut subscriber = opened(&store, move |request| {
+            let target = request.headers()["x-amz-target"]
+                .to_str()
+                .expect("a target is text");
+            let body: Value =
+                serde_json::from_slice(request.body().bytes().expect("a JSON request"))
+                    .expect("a request is JSON");
+            if target.ends_with("ListShards") {
+                let open = listed(&shard("s", &[], false, &[]), false);
+                return json_response(200, &json!({ "Shards": [open] }));
+            }
+            if target.ends_with("GetShardIterator") {
+                let sequence = || {
+                    let sequence = body["StartingSequenceNumber"].as_str();
+                    sequence.expect("a sequence").parse::<usize>()
+                };
+                let read = match body["ShardIteratorType"].as_str() {
+                    Some("AT_SEQUENCE_NUMBER") => sequence().expect("a number") - 1,
+                    Some("AFTER_SEQUENCE_NUMBER") => sequence().expect("a number"),
+                    _ => 0,
+                };
+                return json_response(200, &json!({ "ShardIterator": read.to_string() }));
+            }
+            let read: usize = body["ShardIterator"]
+                .as_str()
+                .and_then(|read| read.parse().ok())
+                .expect("an iterator");
+            if read == expires_at && !expired.swap(true, Ordering::Relaxed) {
+                return json_response(400, &json!({ "__type": "ExpiredIteratorException" }));
+            }
+            let records: Vec<Value> = (read + 1..=4)
+                .take(1)
+                .map(|sequence| {
+                    json!({
+                        "SequenceNumber": sequence.to_string(),
+                        "Data": base64::encode(sequence.to_string()),
+                        "PartitionKey": "k",
+                    })
+                })
+                .collect();
+            let next = (read + records.len()).to_string();
+            json_response(
+                200,
+                &json!({ "Records": records, "NextShardIterator": next }),
+            )
+        })
+        .await;
+        subscriber
+            .seeker()
+            .seek(KinesisPosition::horizon())
+            .await
+            .expect("the horizon is granted");
+
+        let mut seen = Vec::new();
+        let mut stream = std::pin::pin!(subscriber.stream());
+        while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
+            let delivery = delivery.expect("a delivery");
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            // Long enough for the iterator to expire with the first record in the handler.
+            sleep(Duration::from_secs(5)).await;
+            delivery.ack().await.expect("the checkpoint is written");
+        }
+        seen
+    }
+
+    /// The start position reads behind the checkpoint an earlier run left. An iterator that
+    /// expires before anything settles goes on from what this reading handed out: the old
+    /// checkpoint would skip the records between.
+    #[tokio::test(start_paused = true)]
+    async fn an_iterator_that_expires_after_a_seek_does_not_go_back_to_the_old_checkpoint() {
+        assert_eq!(replayed_past_an_expiry(1).await, ["1", "1", "2", "3", "4"]);
+    }
+
+    /// As above with nothing handed out yet, as when the service throttles every read since the
+    /// seek: the reading starts again at the sought position.
+    #[tokio::test(start_paused = true)]
+    async fn an_iterator_that_expires_before_the_first_read_after_a_seek_keeps_the_position() {
+        assert_eq!(replayed_past_an_expiry(0).await, ["1", "2", "3", "4"]);
+    }
+
+    /// A waiting child was sought to the tip, and a look past it fails. The iterator is still
+    /// good, so the child does not fall back to the backlog the seek left behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_look_past_the_tip_keeps_the_tip() {
+        let store = Arc::new(MemoryLeaseStore::default());
+        left(&store, "p", None).await;
+        let parent = LeaseKey::new("orders", "p");
+        let handed_out = store.record_opened_at(&parent, "b", "1").await;
+        assert!(handed_out.expect("record"));
+        let (published, failing) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (service, fails) = (Arc::clone(&published), Arc::clone(&failing));
+        let mut subscriber = opened(&store, move |request| {
+            let body = String::from_utf8_lossy(request.body().bytes().expect("a JSON request"));
+            if fails.load(Ordering::Relaxed) && body.contains("c@") {
+                return json_response(500, &json!({ "__type": "InternalFailureException" }));
+            }
+            waiting_child(service.load(Ordering::Relaxed), &request)
+        })
+        .await;
+        let seeker = subscriber.seeker();
+        let horizon = seeker.seek(KinesisPosition::horizon()).await;
+        horizon.expect("the horizon is granted");
+        let mut stream = std::pin::pin!(subscriber.stream());
+        let first = stream.next().await.expect("open").expect("a delivery");
+        first.ack().await.expect("the checkpoint is written");
+        sleep(Duration::from_secs(1)).await;
+
+        let tip = seeker.seek(KinesisPosition::latest()).await;
+        tip.expect("the tip is granted");
+        failing.store(true, Ordering::Relaxed);
+        sleep(Duration::from_secs(20)).await;
+        failing.store(false, Ordering::Relaxed);
+        published.store(true, Ordering::Relaxed);
         left(&store, "p", Some(SHARD_END)).await;
 
         let mut seen = Vec::new();

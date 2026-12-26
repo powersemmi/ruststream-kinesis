@@ -59,8 +59,11 @@ for its next call. An answer with no records makes the reader wait the descripto
 before it reads again. That keeps the reader inside the five reads a second its shard allows.
 
 An iterator expires five minutes after it was issued. A reader whose iterator expired fetches a new
-one from its checkpoint, or, before anything is settled, from the first record it read; never from
-`LATEST`, so no record is skipped. A throttled read waits one poll interval and tries again with
+one at the first record it handed out that has not settled. With no such record, and whenever a
+reader starts again after a failure, it goes on from the checkpoint. After a seek or `start_at(..)`
+the checkpoint counts only once this reading has written it or another instance has moved it; until
+then the reader goes back to where it started. It never reopens at `LATEST` past a record it read.
+A throttled read waits one poll interval and tries again with
 the same iterator. Any other failed read is reported on the subscription's stream, and the reader
 waits a second and retries its iterator, which is still good. After eleven failures in a row the
 reader stops and releases its lease; the subscription takes the shard again when it next lists the
