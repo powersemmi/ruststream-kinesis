@@ -89,7 +89,8 @@ pub enum KinesisError {
         source: Box<dyn StdError + Send + Sync>,
     },
 
-    /// The handle is used before `connect` filled the shared connection, or after `shutdown`.
+    /// The handle is used before `connect` filled the shared connection, or after `shutdown`. A
+    /// seek handle reports it after its subscription is dropped too.
     #[error("kinesis broker is not connected")]
     NotConnected,
 

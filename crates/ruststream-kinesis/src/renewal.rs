@@ -62,6 +62,11 @@ impl<'a> LeaseKeeper<'a> {
         }
     }
 
+    /// The store the lease lives in.
+    pub(crate) const fn store(&self) -> &'a dyn LeaseStore {
+        self.store
+    }
+
     /// Renews the lease once the cadence asks for it.
     ///
     /// # Errors
@@ -79,7 +84,8 @@ impl<'a> LeaseKeeper<'a> {
     /// Sends `item` once the channel has room, renewing the lease while it waits.
     ///
     /// A channel with room takes the item at once, at the cost of a plain send; only a full one
-    /// arms the renewal timer.
+    /// arms the renewal timer. `Ok(None)` is a delivered item. A full channel also watches
+    /// `interrupts`: what arrives there ends the wait and comes back with the undelivered item.
     ///
     /// # Errors
     ///
@@ -90,15 +96,22 @@ impl<'a> LeaseKeeper<'a> {
     ///
     /// Cancelling drops the item undelivered and never a delivery already in the channel; the
     /// reservation the wait holds is given back.
-    pub(crate) async fn send<T>(&mut self, out: &mpsc::Sender<T>, item: T) -> Result<(), Halt> {
+    pub(crate) async fn send<T, I>(
+        &mut self,
+        out: &mpsc::Sender<T>,
+        item: T,
+        interrupts: &mut mpsc::UnboundedReceiver<I>,
+    ) -> Result<Option<(I, T)>, Halt> {
         let permit = match out.try_reserve() {
             Ok(permit) => permit,
             Err(TrySendError::Closed(())) => return Err(Halt::Closed),
             Err(TrySendError::Full(())) => loop {
                 tokio::select! {
+                    // An interrupt wins over room: what it asks for may make the item stale.
                     // Room wins over a renewal that falls due in the same instant: the renewal
                     // is not late until the lease runs out, and the next wait renews it.
                     biased;
+                    Some(interrupt) = interrupts.recv() => return Ok(Some((interrupt, item))),
                     permit = out.reserve() => break permit.map_err(|_| Halt::Closed)?,
                     () = sleep_until(self.renewed + RENEW_EVERY) => {
                         self.renew().await.map_err(|Lost| Halt::Lost)?;
@@ -107,7 +120,7 @@ impl<'a> LeaseKeeper<'a> {
             },
         };
         permit.send(item);
-        Ok(())
+        Ok(None)
     }
 
     async fn renew(&mut self) -> Result<(), Lost> {
@@ -134,6 +147,31 @@ mod tests {
         LeaseKey::new("orders", "shard-0")
     }
 
+    /// Interrupts nobody sends.
+    fn silent() -> mpsc::UnboundedReceiver<()> {
+        mpsc::unbounded_channel().1
+    }
+
+    /// An interrupt ends a wait for room and hands the item back undelivered.
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_ends_a_wait_for_room() {
+        let store = MemoryLeaseStore::new();
+        let key = lease();
+        let gate = AtomicU64::new(0);
+        assert!(store.acquire(&key, "a", LEASE_TTL).await.expect("acquire"));
+        let (out, mut rx) = mpsc::channel(1);
+        out.send(0).await.expect("room for the first item");
+        let mut keeper = LeaseKeeper::new(&store, &key, "a", &gate);
+        let (interrupts, mut incoming) = mpsc::unbounded_channel();
+        interrupts.send("seek").expect("the receiver is alive");
+
+        let handed_back = keeper.send(&out, 1, &mut incoming).await;
+
+        assert!(matches!(handed_back, Ok(Some(("seek", 1)))));
+        assert_eq!(rx.recv().await, Some(0));
+        assert!(rx.try_recv().is_err(), "the item was not delivered");
+    }
+
     /// A full channel does not let the lease lapse: the wait renews it on the cadence, and the
     /// item goes out once the consumer makes room.
     #[tokio::test(start_paused = true)]
@@ -152,7 +190,8 @@ mod tests {
             rx.recv().await.expect("the first item");
             rx.recv().await.expect("the second item")
         };
-        let (sent, second) = tokio::join!(keeper.send(&out, 1), consumer);
+        let (_interrupts, mut none) = mpsc::unbounded_channel::<()>();
+        let (sent, second) = tokio::join!(keeper.send(&out, 1, &mut none), consumer);
 
         assert!(sent.is_ok(), "the item goes out once there is room");
         assert_eq!(second, 1);
@@ -185,7 +224,10 @@ mod tests {
         out.send(0).await.expect("room for the first item");
         let mut keeper = LeaseKeeper::new(&store, &key, "a", &gate);
 
-        assert!(matches!(keeper.send(&out, 1).await, Err(Halt::Lost)));
+        assert!(matches!(
+            keeper.send(&out, 1, &mut silent()).await,
+            Err(Halt::Lost)
+        ));
         assert_eq!(
             gate.load(Ordering::Acquire),
             1,
@@ -203,16 +245,20 @@ mod tests {
         let (out, rx) = mpsc::channel(1);
         out.send(0).await.expect("room for the first item");
 
+        let mut none = silent();
         let closing = async move {
             tokio::time::sleep(RENEW_EVERY / 2).await;
             drop(rx);
         };
-        let (full, ()) = tokio::join!(keeper.send(&out, 1), closing);
+        let (full, ()) = tokio::join!(keeper.send(&out, 1, &mut none), closing);
         assert!(
             matches!(full, Err(Halt::Closed)),
             "a wait ends when the channel closes"
         );
-        assert!(matches!(keeper.send(&out, 2).await, Err(Halt::Closed)));
+        assert!(matches!(
+            keeper.send(&out, 2, &mut silent()).await,
+            Err(Halt::Closed)
+        ));
     }
 
     /// The cadence renews a held lease and reports a lost one.

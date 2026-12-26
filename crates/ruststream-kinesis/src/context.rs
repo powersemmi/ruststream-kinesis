@@ -98,13 +98,14 @@ impl<Env: Envelope> BuildContext<KinesisMessage<Env>> for KinesisContext {
 ///     id: u64,
 /// }
 ///
-/// /// A batch carrying the rewind marker moves the whole subscription once it settles.
+/// /// A batch carrying the marker record skips the backlog: the subscription reads on from the
+/// /// tip of the stream.
 /// #[subscriber(KinesisStream::new("jobs"))]
-/// async fn rewind(batch: &[Job], ctx: &mut Context<'_, KinesisBatchContext>) -> HandlerOutcome {
+/// async fn work(batch: &[Job], ctx: &mut Context<'_, KinesisBatchContext>) -> HandlerOutcome {
 ///     if batch.iter().any(|job| job.id == u64::MAX)
 ///         && ctx
 ///             .context(SeekHandle)
-///             .seek(KinesisPosition::horizon())
+///             .seek(KinesisPosition::latest())
 ///             .await
 ///             .is_err()
 ///     {
@@ -116,7 +117,7 @@ impl<Env: Envelope> BuildContext<KinesisMessage<Env>> for KinesisContext {
 /// #[ruststream::app]
 /// fn app() -> impl App {
 ///     RustStream::new(AppInfo::new("jobs", "0.1.0")).with_broker(KinesisBroker::new(), |b| {
-///         b.include(rewind.batch(nonzero!(100)))
+///         b.include(work.batch(nonzero!(100)))
 ///     })
 /// }
 /// # }
@@ -188,12 +189,12 @@ impl Field<KinesisContext> for Position {
 /// use ruststream::{Seeker, subscriber};
 /// use ruststream_kinesis::{KinesisPosition, KinesisStream, SeekHandle};
 /// # #[derive(serde::Deserialize)]
-/// # struct Job { id: u64, replay_from_horizon: bool }
+/// # struct Job { id: u64, skip_backlog: bool }
 ///
-/// /// Rewinds the whole subscription when the producer asks for a replay.
+/// /// Skips the whole subscription's backlog when the producer asks for it.
 /// #[subscriber(KinesisStream::new("jobs"))]
 /// async fn work(job: &Job, Ctx(seeker): Ctx<SeekHandle>) -> HandlerOutcome {
-///     if job.replay_from_horizon && seeker.seek(KinesisPosition::horizon()).await.is_err() {
+///     if job.skip_backlog && seeker.seek(KinesisPosition::latest()).await.is_err() {
 ///         return HandlerOutcome::retry();
 ///     }
 ///     HandlerOutcome::ack()

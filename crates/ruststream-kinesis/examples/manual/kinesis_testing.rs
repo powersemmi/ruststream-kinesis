@@ -61,8 +61,11 @@ where
 
 fn app() -> impl App {
     RustStream::new(AppInfo::new("payments", "0.1.0")).with_broker(KinesisBroker::new(), |b| {
+        // Four deliveries per payment, then the record leaves for a stream an operator reads.
         b.include(subscriber(KinesisStream::new("payments"), Accept).build())
             .out(Ledger, Publish::default())
+            .max_attempts(nonzero!(4))
+            .dead_letter("payments.refused")
     })
 }
 
@@ -112,7 +115,7 @@ mod tests {
 
     // --8<-- [start:refusals]
     #[tokio::test]
-    async fn an_entry_the_service_refuses_is_refused() -> Result<(), Box<dyn Error>> {
+    async fn an_entry_the_service_refuses_ends_in_refused() -> Result<(), Box<dyn Error>> {
         let tb = TestApp::start(app()).await?;
         // A partition key is 1 to 256 characters, so the entry for this account is refused.
         let unbookable = payment(&"a".repeat(300));
@@ -120,14 +123,15 @@ mod tests {
             .message(&unbookable)
             .publish()
             .await?;
-
         tb.broker::<KinesisBroker>()
             .subscriber("payments")
-            .assert_called_once()
-            .settled(HandlerOutcome::retry());
+            .assert_called(4);
         tb.broker::<KinesisBroker>()
             .published::<Entry>("ledger")
             .assert_not_called();
+        tb.broker::<KinesisBroker>()
+            .published::<Payment>("payments.refused")
+            .assert_called_once();
         Ok(())
     }
     // --8<-- [end:refusals]

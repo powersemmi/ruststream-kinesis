@@ -2,10 +2,14 @@
 //! with an `impl Handle`, mounted with the `subscriber` constructor.
 //!
 //! ```text
-//! docker compose up -d
-//! AWS_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
-//!     AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
-//!     cargo run --example manual_guide_leases --features testing,dynamodb-lease
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! export AWS_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
+//!     AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
+//! docker compose -f docker-compose.test.yml exec localstack \
+//!     awslocal dynamodb create-table --table-name warehouse-leases \
+//!     --attribute-definitions AttributeName=lease_key,AttributeType=S \
+//!     --key-schema AttributeName=lease_key,KeyType=HASH --billing-mode PAY_PER_REQUEST
+//! cargo run --example manual_guide_leases --features testing,dynamodb-lease,ruststream/logging
 //! ```
 
 use std::error::Error;
@@ -67,6 +71,8 @@ fn service(config: &SdkConfig, table: &str) -> RustStream {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    // `run` installs no logger: a `main` of the service's own does it, before anything is logged.
+    ruststream::logging::init()?;
     let config = aws_config::defaults(BehaviorVersion::latest()).load().await;
     service(&config, "warehouse-leases").run().await?;
     Ok(())

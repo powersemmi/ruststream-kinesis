@@ -47,6 +47,8 @@ const QUIET: Duration = Duration::from_secs(2);
 /// How long the lease of an instance that died stays live before another may take it. Short, so
 /// the takeover lands on the coordinator's next pass rather than one after it.
 const DEAD_LEASE: Duration = Duration::from_secs(2);
+/// Longer than the ten seconds between two listings of the shards.
+const PAST_A_LISTING: Duration = Duration::from_secs(12);
 
 /// The stack's endpoint, or `None` to skip the live checks below. Under `RUSTSTREAM_REQUIRE_LIVE`
 /// a missing endpoint is a failure instead, so a job that started a stack cannot report `ok`
@@ -208,7 +210,8 @@ async fn create_if_missing_provisions_the_shard_count_it_names() {
     };
     let client = observer(&endpoint).await;
     let connected = connect(&endpoint).await;
-    let stream_name = unique("provision");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("provision"));
 
     let subscriber = source(&stream_name)
         .create_if_missing(3)
@@ -248,7 +251,8 @@ async fn a_partition_key_pins_its_records_to_one_shard_and_distinct_keys_spread(
         return;
     };
     let connected = connect(&endpoint).await;
-    let stream_name = unique("routing");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("routing"));
 
     let mut subscriber = from_horizon(&stream_name, 2)
         .subscribe(&connected)
@@ -329,7 +333,8 @@ async fn a_split_hands_the_stream_to_the_children_once_the_parent_is_consumed() 
     let client = observer(&endpoint).await;
     let leases = Arc::new(MemoryLeaseStore::new());
     let connected = connect_with(&endpoint, &leases).await;
-    let stream_name = unique("split");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("split"));
 
     let mut subscriber = from_horizon(&stream_name, 1)
         .subscribe(&connected)
@@ -405,6 +410,121 @@ async fn a_split_hands_the_stream_to_the_children_once_the_parent_is_consumed() 
     connected.shutdown().await.expect("shutdown succeeds");
 }
 
+/// A service that reads at the tip and splits its stream before the first record settled: the
+/// parent has no checkpoint yet, and the children still wait for it. What is published to them
+/// meanwhile arrives after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_split_with_a_record_unsettled_keeps_order_and_loses_nothing_at_the_tip() {
+    let Some(endpoint) = test_endpoint() else {
+        return;
+    };
+    let client = observer(&endpoint).await;
+    let connected = connect(&endpoint).await;
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("split-unsettled"));
+
+    let mut subscriber = source(&stream_name)
+        .create_if_missing(1)
+        .subscribe(&connected)
+        .await
+        .expect("subscription opens");
+    let publisher = connected.publisher();
+    publish_keyed(&publisher, &stream_name, "parent", "before-0").await;
+    publish_keyed(&publisher, &stream_name, "parent", "before-1").await;
+
+    let mut stream = pin!(subscriber.stream());
+    let first = tokio::time::timeout(RECV_TIMEOUT, stream.next())
+        .await
+        .expect("delivery arrives")
+        .expect("stream is open")
+        .expect("delivery is ok");
+    let parent = first
+        .headers()
+        .get_str(SHARD_HEADER)
+        .expect("every delivery names its shard")
+        .to_owned();
+    split_in_half(&client, &stream_name, &parent).await;
+    publish_keyed(&publisher, &stream_name, "spread-0", "after-0").await;
+    publish_keyed(&publisher, &stream_name, "spread-1", "after-1").await;
+
+    // A slow handler: nothing settles until the coordinator has listed the children.
+    let mut held = vec![first];
+    while let Ok(next) = tokio::time::timeout(PAST_A_LISTING, stream.next()).await {
+        held.push(next.expect("stream is open").expect("delivery is ok"));
+    }
+    let mut seen = Vec::new();
+    for message in held {
+        seen.push(String::from_utf8_lossy(message.payload()).into_owned());
+        message.ack().await.expect("ack succeeds");
+    }
+    assert_eq!(seen, ["before-0", "before-1"], "the children wait");
+
+    seen.clear();
+    for _ in 0..2 {
+        seen.push(next_payload(&mut stream).await);
+    }
+    seen.sort();
+    assert_eq!(seen, ["after-0", "after-1"]);
+
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// The same split of a shard that never got a record, listed before its reader has seen it end:
+/// what is published to the children meanwhile is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_split_of_a_quiet_shard_loses_nothing_at_the_tip() {
+    let Some(endpoint) = test_endpoint() else {
+        return;
+    };
+    let client = observer(&endpoint).await;
+    let connected = connect(&endpoint).await;
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("split-quiet"));
+
+    // The pause between reads is longer than the pause between listings, so the listing that
+    // shows the children comes first.
+    let mut subscriber = source(&stream_name)
+        .poll_interval(PAST_A_LISTING * 2)
+        .create_if_missing(1)
+        .subscribe(&connected)
+        .await
+        .expect("subscription opens");
+    let publisher = connected.publisher();
+    let parent = shards_of(&client, &stream_name).await[0]
+        .shard_id()
+        .to_owned();
+    let mut stream = pin!(subscriber.stream());
+
+    split_in_half(&client, &stream_name, &parent).await;
+    publish_keyed(&publisher, &stream_name, "spread-0", "after-0").await;
+    publish_keyed(&publisher, &stream_name, "spread-1", "after-1").await;
+
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        seen.push(next_payload(&mut stream).await);
+    }
+    seen.sort();
+    assert_eq!(seen, ["after-0", "after-1"]);
+
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// The next delivery's payload, settled.
+async fn next_payload<S, M>(stream: &mut S) -> String
+where
+    S: futures::Stream<Item = Result<M, ruststream_kinesis::KinesisError>> + Unpin,
+    M: IncomingMessage + Settle,
+{
+    let message = tokio::time::timeout(RECV_TIMEOUT, stream.next())
+        .await
+        .expect("delivery arrives")
+        .expect("stream is open")
+        .expect("delivery is ok");
+    let payload = String::from_utf8_lossy(message.payload()).into_owned();
+    message.ack().await.expect("ack succeeds");
+    payload
+}
+
 /// One instance reads a shard at a time. Two subscriptions over one stream, sharing the lease
 /// store a deployment would share, and the records go to whichever took the lease - never to
 /// both. This is the promise behind at-least-once delivery on a sharded log, and it lives in the
@@ -418,7 +538,8 @@ async fn one_instance_reads_a_shard_and_the_other_waits() {
     let leases = Arc::new(MemoryLeaseStore::new());
     let first = connect_with(&endpoint, &leases).await;
     let second = connect_with(&endpoint, &leases).await;
-    let stream_name = unique("exclusive");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("exclusive"));
 
     let mut one = from_horizon(&stream_name, 1)
         .subscribe(&first)
@@ -493,7 +614,8 @@ async fn a_merge_gates_the_child_on_both_of_its_parents() {
     let client = observer(&endpoint).await;
     let leases = Arc::new(MemoryLeaseStore::new());
     let connected = connect_with(&endpoint, &leases).await;
-    let stream_name = unique("merge");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("merge"));
 
     let mut subscriber = from_horizon(&stream_name, 2)
         .subscribe(&connected)
@@ -591,7 +713,8 @@ async fn a_shard_taken_over_mid_run_resumes_from_its_checkpoint() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("takeover");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("takeover"));
     client
         .create_stream()
         .stream_name(&stream_name)
@@ -674,7 +797,8 @@ async fn a_child_shard_started_mid_run_reads_what_landed_before_its_reader() {
     let client = observer(&endpoint).await;
     let leases = Arc::new(MemoryLeaseStore::new());
     let connected = connect_with(&endpoint, &leases).await;
-    let stream_name = unique("child-tip");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("child-tip"));
 
     let mut subscriber = StartAt::new(
         source(&stream_name).create_if_missing(1),
@@ -737,9 +861,10 @@ const BACKLOG: usize = 100;
 /// Longer than the reader's renewal cadence, so a reader that renews while it waits is seen to.
 const RENEWAL: Duration = Duration::from_secs(8);
 
-/// The shared lease store an instance sees, with a switch that makes it answer the next renewal
-/// as fenced, the answer an instance gets once another took its shard. Every renewal is reported,
-/// so the test sees when the reader renewed, not only that it eventually did.
+/// The shared lease store an instance sees, with a switch that hands its shard to another: from
+/// then on renewals answer as fenced and the shard cannot be taken again, so the coordinator's next
+/// pass does not restart the reader. Every renewal is reported, so the test sees when the reader
+/// renewed, not only that it eventually did.
 #[derive(Default)]
 struct Fenceable {
     leases: MemoryLeaseStore,
@@ -755,7 +880,12 @@ impl LeaseStore for Fenceable {
         owner: &'a str,
         ttl: Duration,
     ) -> BoxFuture<'a, Result<bool, LeaseError>> {
-        self.leases.acquire(key, owner, ttl)
+        Box::pin(async move {
+            if self.fenced.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            self.leases.acquire(key, owner, ttl).await
+        })
     }
 
     fn renew<'a>(
@@ -818,7 +948,8 @@ async fn a_stalled_consumer_keeps_its_lease_and_a_lost_lease_stops_the_shard() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("stalled");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("stalled"));
     client
         .create_stream()
         .stream_name(&stream_name)

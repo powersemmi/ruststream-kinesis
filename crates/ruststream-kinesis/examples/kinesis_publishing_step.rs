@@ -46,14 +46,18 @@ async fn record(
     }
     HandlerOutcome::ack()
 }
-// --8<-- [end:step]
 
 #[ruststream::app]
 fn app() -> impl App {
     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(KinesisBroker::new(), |b| {
-        b.include(record).out(Journal, Publish::default())
+        // Four deliveries per order, then the record leaves for a stream an operator reads.
+        b.include(record)
+            .out(Journal, Publish::default())
+            .max_attempts(nonzero!(4))
+            .dead_letter("orders.unjournalled")
     })
 }
+// --8<-- [end:step]
 
 #[cfg(test)]
 mod tests {
@@ -64,6 +68,27 @@ mod tests {
     use ruststream_kinesis::prelude::*;
 
     use super::{Journal, Journalled, Order, app};
+
+    #[tokio::test]
+    async fn an_order_with_an_unusable_key_is_set_aside() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(app()).await?;
+        // A partition key is 1 to 256 characters, so the journal entry of this tenant is refused.
+        tb.broker::<KinesisBroker>()
+            .message(&Order {
+                id: 7,
+                tenant: "a".repeat(300),
+            })
+            .publish()
+            .await?;
+        tb.broker::<KinesisBroker>()
+            .subscriber("orders")
+            .assert_called(4);
+        tb.broker::<KinesisBroker>()
+            .published::<Order>("orders.unjournalled")
+            .assert_called_once();
+        tb.shutdown().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn each_entry_is_keyed_by_its_tenant() -> Result<(), Box<dyn Error>> {

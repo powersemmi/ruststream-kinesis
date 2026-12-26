@@ -51,7 +51,7 @@ fn test_endpoint() -> Option<String> {
 
 /// The AWS configuration both the broker and the lease store are built from, pointed at the
 /// stack: one stack answers for both services.
-async fn config(endpoint: &str) -> SdkConfig {
+pub(crate) async fn config(endpoint: &str) -> SdkConfig {
     aws_config::defaults(BehaviorVersion::latest())
         .endpoint_url(endpoint)
         .region(Region::new("us-east-1"))
@@ -67,7 +67,7 @@ fn unique(name: &str) -> String {
 
 /// Creates the lease table the store documents - a string partition key named `lease_key` and
 /// nothing else - and waits until it is usable.
-async fn provision_table(config: &SdkConfig, table: &str) -> aws_sdk_dynamodb::Client {
+pub(crate) async fn provision_table(config: &SdkConfig, table: &str) -> aws_sdk_dynamodb::Client {
     let client = aws_sdk_dynamodb::Client::new(config);
     client
         .create_table()
@@ -319,7 +319,8 @@ async fn a_subscription_records_its_progress_in_the_table() {
         .await
         .expect("broker connects");
 
-    let stream_name = unique("progress");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("progress"));
     let mut subscriber = StartAt::new(
         KinesisStream::new(stream_name.as_str())
             .create_if_missing(1)
@@ -618,7 +619,8 @@ async fn a_table_from_an_earlier_version_resumes_from_its_bare_row() {
     let config = config(&endpoint).await;
     let table = unique("upgrade");
     let client = provision_table(&config, &table).await;
-    let stream_name = unique("upgrade");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("upgrade"));
 
     let kinesis = aws_sdk_kinesis::Client::new(&config);
     kinesis
@@ -707,7 +709,8 @@ async fn a_takeover_without_a_checkpoint_resumes_where_the_previous_owner_starte
     let config = config(&endpoint).await;
     let table = unique("takeover");
     let client = provision_table(&config, &table).await;
-    let stream_name = unique("takeover");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("takeover"));
     let instance = async |owner: &str| -> ConnectedKinesisBroker {
         KinesisBroker::from_config(config.clone())
             .lease_store(Arc::new(DynamoLeaseStore::new(&config, &table)) as Arc<dyn LeaseStore>)

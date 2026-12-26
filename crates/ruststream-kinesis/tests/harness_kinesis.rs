@@ -692,6 +692,34 @@ async fn the_position_key_names_the_record_the_delivery_headers_name() {
     tb.shutdown().await.expect("the harness shuts down");
 }
 
+/// The first record's handler seeks with far more behind it than the live subscription's channel
+/// holds. The service's reader serves that seek while it waits for room; in process the
+/// subscription applies a seek in its own poll and has no reader to wait for, and both move the
+/// same way: nothing read before the seek reaches the handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_over_a_long_backlog_drops_what_was_queued() {
+    let broker = seeded("jobs", std::iter::once(MARKER).chain(1..300)).await;
+    let app = RustStream::new(AppInfo::new("jobs", "0.1.0")).with_broker(broker, |b| {
+        b.include(work.start_at(KinesisPosition::horizon()))
+    });
+    let tb = TestApp::start(app).await.expect("the harness starts");
+    tb.settle().await.expect("the replay settles");
+
+    let jobs = tb.broker::<KinesisBroker>();
+    jobs.message(&Job { id: 300 })
+        .to("jobs")
+        .publish()
+        .await
+        .expect("the publish succeeds");
+
+    assert_eq!(
+        jobs.subscriber("jobs").received::<Job>(),
+        vec![Job { id: MARKER }, Job { id: 300 }],
+    );
+
+    tb.shutdown().await.expect("the harness shuts down");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_batch_repositions_the_subscription_through_the_batch_context() {
     let broker = seeded("batches", [1, 2, MARKER, 3, 4]).await;

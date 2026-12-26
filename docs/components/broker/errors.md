@@ -21,7 +21,7 @@ The SDK error behind it is its `source`, formatted with its whole cause chain, s
 | `AggregatedRecord` | a record was written by the Kinesis Producer Library's aggregation, which the crate does not unpack |
 | `Publish` | the service refused a record or did not store it |
 | `Lease` | the lease store failed, or refused a row it cannot read |
-| `NotConnected` | a publisher or a seek handle was used after the broker shut down |
+| `NotConnected` | a publisher or a seek handle was used after the broker shut down, or a seek handle after its subscription was dropped |
 | `Invalid` | the descriptor cannot work, such as an empty stream name or a shard count below one |
 
 A service meets the error in three places.
@@ -32,7 +32,7 @@ The enum is `#[non_exhaustive]`, so a `match` on it ends with a wildcard arm.
 
 ## Example
 
-An archive record the service refuses is logged with its cause, and the invoice is settled as a retry.
+An archive record the service refuses is logged with its cause, and the invoice is retried at once.
 The mount site caps the retries at three deliveries, and then the invoice leaves for `invoices.unarchived`.
 
 <Tabs groupId="api">

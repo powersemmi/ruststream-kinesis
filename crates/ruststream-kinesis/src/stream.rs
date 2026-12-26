@@ -41,7 +41,8 @@ use crate::subscriber::KinesisSubscriber;
 /// The subscription lists the stream's shards and lists them again as splits and merges change
 /// the set, takes a lease per shard, and runs one reader per shard it holds. A child of a split
 /// or a merge starts only after its parents are fully consumed, which keeps per-key ordering
-/// across resharding.
+/// across resharding. A parent that retention has removed from the stream holds no child back once
+/// its reader here has stopped.
 ///
 /// A broker reads a stream through one subscription: a second subscription to the same stream
 /// on one broker is refused when it opens. A second [`KinesisBroker`](crate::KinesisBroker) with
@@ -527,8 +528,9 @@ where
     ///
     /// The copy keeps the record's partition key and lands on that key's shard, at the tip rather
     /// than in the place the original held, so a deferred record loses its position in the
-    /// stream's order. Where that order matters, declare no cap and let `HandlerOutcome::retry()` hold the
-    /// shard: the checkpoint stops at the record, and the shard is read again from it.
+    /// stream's order. `HandlerOutcome::retry()` with neither a cap nor a dead-letter stream does
+    /// not keep that order either: the checkpoint stops at the record, the records behind it are
+    /// still handled, and the shard is read again from it when its lease is next taken.
     ///
     /// `max_attempts(n)` counts the first delivery, and under it `HandlerOutcome::retry()` becomes
     /// a published copy as well, because only a copy carries the attempt count forward.

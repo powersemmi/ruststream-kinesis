@@ -76,6 +76,7 @@ The same handler rebuilds the balances when a posting of a newer revision arrive
 [`Ctx<SeekHandle>`](../components/positions/seek.md) gives the handler the [`KinesisSeeker`](api:ruststream_kinesis::KinesisSeeker) of its own subscription.
 [`seek`](api:ruststream::Seeker::seek) moves the subscription to the oldest record, and the handler reads every posting again.
 The posting that started the rebuild comes back as well, and this time the projection applies it.
+The model is cleared only once the seek has succeeded, so a failed seek leaves it as it was.
 
 A seek takes any of the positions above.
 A position for the whole stream moves every shard this instance holds.
@@ -101,6 +102,7 @@ Card postings arrive in volume, so the spend is built in [batches](../components
 </TabItem>
 </Tabs>
 
+The batch handler looks through the whole batch before it applies any of it.
 A batch handler declares [`KinesisBatchContext`](../components/context/batch-context.md) instead of the per-delivery context.
 It carries the same `SeekHandle` key and no position, because a batch spans many records.
 A body that needs the place of one record reads its `kinesis-shard-id` and `kinesis-sequence-number` headers.

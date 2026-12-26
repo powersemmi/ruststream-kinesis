@@ -3,8 +3,8 @@
 //! `main` is written by hand.
 //!
 //! ```text
-//! docker compose up -d
-//! cargo run --example manual_guide_retries --features testing -- run
+//! docker compose -f docker-compose.test.yml up -d --wait
+//! cargo run --example manual_guide_retries --features testing,ruststream/logging -- run
 //! ```
 
 use std::convert::Infallible;
@@ -129,7 +129,11 @@ impl Handle<Refund, (), (), (), Clients> for Review {
 // --8<-- [end:dead_letters]
 
 // --8<-- [start:app]
-fn service(broker: KinesisBroker) -> impl App<State = Clients> {
+fn app() -> impl App<State = Clients> {
+    let broker = KinesisBroker::new()
+        .endpoint("http://localhost:4566")
+        .region("us-east-1")
+        .test_credentials();
     RustStream::new(AppInfo::new("refunds", "0.1.0"))
         .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
         .with_broker(broker, |b| {
@@ -154,14 +158,7 @@ fn service(broker: KinesisBroker) -> impl App<State = Clients> {
 }
 
 fn main() -> ExitCode {
-    run_main(|| {
-        service(
-            KinesisBroker::new()
-                .endpoint("http://localhost:4566")
-                .region("us-east-1")
-                .test_credentials(),
-        )
-    })
+    run_main(app)
 }
 // --8<-- [end:app]
 
@@ -197,8 +194,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_busy_processor_is_asked_again_after_the_backoff() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(service(KinesisBroker::new()), |_| with_processor(1, false))
-            .await?;
+        let tb = TestApp::with_state(app(), |_| with_processor(1, false)).await?;
         let mut key = HeaderMap::new();
         key.insert(PARTITION_KEY_HEADER, "card-4242");
 
@@ -233,8 +229,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_processor_sends_the_refund_to_review() -> Result<(), Box<dyn Error>> {
-        let tb =
-            TestApp::with_state(service(KinesisBroker::new()), |_| with_processor(0, true)).await?;
+        let tb = TestApp::with_state(app(), |_| with_processor(0, true)).await?;
 
         tb.broker::<KinesisBroker>()
             .message(&refund(2))
@@ -259,7 +254,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_declined_card_is_dropped() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::start(service(KinesisBroker::new())).await?;
+        let tb = TestApp::start(app()).await?;
         let declined = Refund {
             card: String::new(),
             ..refund(3)

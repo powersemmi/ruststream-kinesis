@@ -39,8 +39,14 @@ that reaches the end of a closed shard gets no next iterator: that is `SHARD_END
 The records of one key may sit on a parent and then on a child. To keep their order, a consumer
 reads each parent to its end before it reads the child. The crate checks this for each child
 before it takes the child's lease: every parent must be marked `SHARD_END` in the lease store, or
-gone from the listing because retention trimmed it. A closed parent with no checkpoint counts as
-read when the subscription starts at the tip, since its old records are skipped anyway. A reader
+gone from the listing because retention trimmed it. A trimmed parent that a reader of this instance
+is still handing out keeps its child waiting. When the subscription
+starts at the tip, a closed parent with no checkpoint counts as read, its history skipped by
+request, only if it was already closed when the subscription first listed the stream and no record
+of it was ever handed out. A shard that splits under a running service is therefore read to its end
+before its children. So is a closed parent that itself continues a shard already read to its end.
+Any other process that starts after a split, with the parent neither marked
+`SHARD_END` nor handed out from, takes the parent for one split long ago. A reader
 writes `SHARD_END` only after every delivery of its shard has settled.
 
 The subscription lists the shards again every 10 seconds, so a child opens within that time once

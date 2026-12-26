@@ -80,6 +80,9 @@ fn service(broker: KinesisBroker) -> RustStream {
                 .batch(nonzero!(100))
                 .build(),
         )
+        // Four checks per refund, then the record leaves for a stream an operator reads.
+        .max_attempts(nonzero!(4))
+        .dead_letter("refunds.review")
     })
 }
 // --8<-- [end:batches]
@@ -143,6 +146,31 @@ mod tests {
             .assert_called_once()
             .assert_batch_sizes(&[3])
             .settled(HandlerOutcome::ack());
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refund_nobody_approves_ends_in_review() -> Result<(), Box<dyn Error>> {
+        let tb = TestApp::start(service(KinesisBroker::new())).await?;
+        tb.broker::<KinesisBroker>()
+            .message(&Refund {
+                id: 2,
+                approved: false,
+            })
+            .publish()
+            .await?;
+        // One recheck more than the cap needs.
+        for _ in 0..4 {
+            tb.advance(RECHECK).await?;
+        }
+
+        tb.broker::<KinesisBroker>()
+            .subscriber("refunds")
+            .assert_called(4);
+        tb.broker::<KinesisBroker>()
+            .published::<Refund>("refunds.review")
+            .assert_called_once();
         tb.shutdown().await?;
         Ok(())
     }

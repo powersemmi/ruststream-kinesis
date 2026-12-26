@@ -11,6 +11,7 @@ mod dynamo;
 pub mod envelope;
 mod error;
 mod fan_out;
+mod hold;
 #[cfg(feature = "testing")]
 mod in_process;
 mod lease;
@@ -18,6 +19,8 @@ mod message;
 pub mod prelude;
 mod publisher;
 mod renewal;
+mod replay;
+mod reposition;
 mod stream;
 mod subscriber;
 mod track;

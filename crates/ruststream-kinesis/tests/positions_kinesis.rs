@@ -93,7 +93,7 @@ async fn provision(client: &aws_sdk_kinesis::Client, stream: &str, shards: i32) 
 ///
 /// Waits until the stream holds `expected` of them, so the position a test names is the service's
 /// own answer rather than the test's clock.
-async fn arrival_millis(
+pub(crate) async fn arrival_millis(
     client: &aws_sdk_kinesis::Client,
     stream: &str,
     expected: usize,
@@ -154,7 +154,7 @@ async fn arrival_millis(
 /// The stack's `AtTimestamp` iterator compares whole seconds, so two records published inside one
 /// second cannot be told apart by an instant. The wait is part of the fixture rather than
 /// synchronisation: it is what gives the position something to cut between.
-async fn past_the_second_of(millis: i64) {
+pub(crate) async fn past_the_second_of(millis: i64) {
     let next_second = (millis / 1000 + 1) * 1000;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -175,7 +175,8 @@ async fn the_trim_horizon_replays_a_backlog_the_subscription_never_saw() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("horizon");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("horizon"));
     provision(&client, &stream_name, 1).await;
 
     let connected = connect(&endpoint).await;
@@ -221,7 +222,8 @@ async fn the_tip_skips_the_backlog_and_takes_only_what_follows() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("latest");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("latest"));
     provision(&client, &stream_name, 1).await;
 
     let connected = connect(&endpoint).await;
@@ -279,7 +281,8 @@ async fn a_timestamp_opens_the_subscription_at_the_instant_it_names() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("timestamp");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("timestamp"));
     provision(&client, &stream_name, 1).await;
 
     let connected = connect(&endpoint).await;
@@ -340,7 +343,8 @@ async fn a_position_on_a_shard_this_instance_does_not_own_is_refused() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("unowned");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("unowned"));
     provision(&client, &stream_name, 1).await;
 
     let connected = connect(&endpoint).await;

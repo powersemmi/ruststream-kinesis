@@ -83,9 +83,10 @@ counts as one.
 The copy goes to the stream the subscription reads, the address the
 [`KinesisStream`](api:ruststream_kinesis::KinesisStream) descriptor reports, so a registration
 names no destination. It lands at the tip, on the shard its partition key picks, behind the records
-written since. So a retried record loses its order against its neighbours. Where that order
-matters, declare no cap and let `retry()` hold the shard. Every consumer of the stream receives the
-copy, not only the one that retried.
+written since. So a retried record loses its order against its neighbours. A `retry()`
+with neither a cap nor a dead-letter stream does not keep that order either: the records behind it
+are handled before the shard is read again. Every consumer of the stream receives the copy, not
+only the one that retried.
 
 A spent record goes to the dead-letter stream with its payload and headers. A cap without a
 dead-letter stream retires the record the way `drop` does.

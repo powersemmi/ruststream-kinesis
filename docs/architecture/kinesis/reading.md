@@ -40,7 +40,12 @@ Each [`KinesisPosition`](api:ruststream_kinesis::KinesisPosition) is one of thos
 `horizon()`, `latest()`, `timestamp(ms)` and `sequence(shard, seq)`, which names one record of one
 shard. A stored checkpoint opens the shard after the record it names. A shard with no checkpoint
 opens at `LATEST`, unless `start_at(..)` names another position. `start_at(..)` applies at
-startup, to the shards the subscription opens with, ahead of their checkpoints. A reader started
+startup, to the shards this instance takes when the subscription opens, ahead of their checkpoints.
+A position in the past also reads the closed shards, each to its end before its children, and a
+child keeps its lease while it waits for its parents and then opens at the position. A finished
+shard is read again only when this instance took all of its children too: otherwise another
+instance may be reading a child, and the parent's older records would follow its newer ones.
+A reader started
 later, for a child shard or for a shard taken over from another instance, resumes from the
 checkpoint. Without a checkpoint it opens `AT_SEQUENCE_NUMBER` of the first record the shard's
 last reading read: each reading records that record in the shard's lease row before it hands the
@@ -54,8 +59,11 @@ for its next call. An answer with no records makes the reader wait the descripto
 before it reads again. That keeps the reader inside the five reads a second its shard allows.
 
 An iterator expires five minutes after it was issued. A reader whose iterator expired fetches a new
-one from its checkpoint, or, before anything is settled, from the first record it read; never from
-`LATEST`, so no record is skipped. A throttled read waits one poll interval and tries again with
+one at the first record it handed out that has not settled. With no such record, and whenever a
+reader starts again after a failure, it goes on from the checkpoint. After a seek or `start_at(..)`
+the checkpoint counts only once this reading has written it or another instance has moved it; until
+then the reader goes back to where it started. It never reopens at `LATEST` past a record it read.
+A throttled read waits one poll interval and tries again with
 the same iterator. Any other failed read is reported on the subscription's stream, and the reader
 waits a second and retries its iterator, which is still good. After eleven failures in a row the
 reader stops and releases its lease; the subscription takes the shard again when it next lists the
