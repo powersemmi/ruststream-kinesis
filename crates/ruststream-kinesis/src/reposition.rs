@@ -11,6 +11,8 @@ use std::error::Error;
 use std::future;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use aws_sdk_kinesis::error::DisplayErrorContext;
+use aws_sdk_kinesis::operation::get_records::GetRecordsError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::cursor::{ShardStart, iterator_at};
@@ -26,6 +28,18 @@ pub(crate) struct Moved {
     pub(crate) start: ShardStart,
     /// Answered by the reader once it reads from the position.
     pub(crate) done: oneshot::Sender<Result<(), KinesisError>>,
+}
+
+/// What a look past a sought tip found.
+pub(crate) enum PastTip {
+    /// Nothing yet: look again with this iterator.
+    Quiet(String),
+    /// The first record after the tip, by its sequence number.
+    Record(String),
+    /// The shard is closed and holds nothing after the tip.
+    End,
+    /// The iterator is of no more use, so where the tip was is not known any more.
+    Unknown,
 }
 
 /// The seek commands of one shard's reader, and what granting one takes.
@@ -98,6 +112,39 @@ impl<'a> Seeks<'a> {
         };
         self.refuse(seek, source);
         None
+    }
+
+    /// Looks for the first record after a tip `iterator` was granted at, for a reader that cannot
+    /// read from it yet. The tip moves, so only that record names the place later on.
+    pub(crate) async fn past_tip(&self, iterator: String) -> PastTip {
+        let request = self.client.get_records().shard_iterator(&iterator).limit(1);
+        match request.send().await {
+            Ok(output) => match (
+                output.records.into_iter().next(),
+                output.next_shard_iterator,
+            ) {
+                (Some(record), _) => PastTip::Record(record.sequence_number),
+                (None, Some(next)) => PastTip::Quiet(next),
+                (None, None) => PastTip::End,
+            },
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(GetRecordsError::is_provisioned_throughput_exceeded_exception) =>
+            {
+                PastTip::Quiet(iterator)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    stream = self.lease.stream(),
+                    shard = self.lease.shard(),
+                    error = %DisplayErrorContext(&err),
+                    "a shard waiting for its parents lost the tip it was sought to; it opens at \
+                     its oldest record",
+                );
+                PastTip::Unknown
+            }
+        }
     }
 
     /// Answers `seek` with an error that names the shard; the reading is as it was.

@@ -44,8 +44,8 @@ pub(crate) fn read_again(listed: &[Shard], taken: &HashMap<String, bool>) -> Has
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use aws_config::{BehaviorVersion, Region, SdkConfig};
@@ -108,11 +108,30 @@ mod tests {
         shard("m", &["f", "a"], false, &["m1"]),
     ];
 
+    /// What a listing after the first one shows of a recorded stream.
+    #[derive(Clone, Copy)]
+    enum Listing {
+        /// Every shard, as the first listing had it.
+        Whole,
+        /// Retention has removed this shard from the stream.
+        Without(&'static str),
+        /// The first listing was taken before any shard was split: until the next one, the stream
+        /// holds the shards with no parent, open.
+        Split,
+        /// As `Split`, and the next listing is also `Without` this shard.
+        SplitSince(&'static str),
+    }
+
+    /// The iterators a test asked for, as `shard:type`.
+    type Asked = Arc<Mutex<Vec<String>>>;
+
     /// The service's answers to a polling reader over `shards`. An iterator names its shard.
-    /// `trimmed` is the shard retention has removed from the stream, which a listing leaves out.
+    /// `trimmed` is the shard a listing leaves out; `unsplit` answers for the stream as it was
+    /// before its shards were split.
     fn answer(
         shards: &[Recorded],
         trimmed: Option<&str>,
+        unsplit: bool,
         request: &http::Request<SdkBody>,
     ) -> http::Response<SdkBody> {
         let target = request.headers()["x-amz-target"]
@@ -124,11 +143,18 @@ mod tests {
             let listed: Vec<Value> = shards
                 .iter()
                 .filter(|shard| Some(shard.id) != trimmed)
-                .map(listed)
+                .filter(|shard| !unsplit || shard.parents.is_empty())
+                .map(|shard| listed(shard, shard.closed && !unsplit))
                 .collect();
             json!({ "Shards": listed })
         } else if target.ends_with("GetShardIterator") {
-            json!({ "ShardIterator": body["ShardId"] })
+            // Records are published before the split: a tip taken after it is past every one.
+            if body["ShardIteratorType"] == "LATEST" && !unsplit {
+                let id = body["ShardId"].as_str().expect("a shard id");
+                json!({ "ShardIterator": format!("{id}+") })
+            } else {
+                json!({ "ShardIterator": body["ShardId"] })
+            }
         } else {
             let iterator = body["ShardIterator"].as_str().expect("an iterator");
             let (id, read) = iterator
@@ -148,7 +174,7 @@ mod tests {
                     })
                 })
                 .collect();
-            if shard.closed {
+            if shard.closed && !unsplit {
                 json!({ "Records": records })
             } else {
                 json!({ "Records": records, "NextShardIterator": format!("{id}+") })
@@ -160,13 +186,13 @@ mod tests {
             .expect("a response builds")
     }
 
-    fn listed(shard: &Recorded) -> Value {
+    fn listed(shard: &Recorded, closed: bool) -> Value {
         let mut listed = json!({
             "ShardId": shard.id,
             "HashKeyRange": { "StartingHashKey": "0", "EndingHashKey": "9" },
             "SequenceNumberRange": { "StartingSequenceNumber": "1" },
         });
-        if shard.closed {
+        if closed {
             listed["SequenceNumberRange"]["EndingSequenceNumber"] = "9".into();
         }
         if let Some(parent) = shard.parents.first() {
@@ -180,18 +206,43 @@ mod tests {
 
     /// What a subscription that starts at the horizon over `store` delivers before it goes quiet.
     async fn replayed(shards: &'static [Recorded], store: Arc<dyn LeaseStore>) -> Vec<String> {
-        replayed_trimming(shards, None, Duration::ZERO, store).await
+        delivered(
+            shards,
+            Listing::Whole,
+            Duration::ZERO,
+            Some(KinesisPosition::horizon()),
+            store,
+            &Asked::default(),
+        )
+        .await
     }
 
     /// As [`replayed`], over a stream whose retention removes `trimmed` after the first listing,
     /// with a handler that takes `handling` over each record.
     async fn replayed_trimming(
         shards: &'static [Recorded],
-        trimmed: Option<&'static str>,
+        trimmed: &'static str,
         handling: Duration,
         store: Arc<dyn LeaseStore>,
     ) -> Vec<String> {
+        let start = Some(KinesisPosition::horizon());
+        let later = Listing::Without(trimmed);
+        delivered(shards, later, handling, start, store, &Asked::default()).await
+    }
+
+    /// What a subscription over `store`, sought to `start` if one is given, delivers before it
+    /// goes quiet, with a handler that takes `handling` over each record. Every listing after the
+    /// first one shows what `later` says.
+    async fn delivered(
+        shards: &'static [Recorded],
+        later: Listing,
+        handling: Duration,
+        start: Option<KinesisPosition>,
+        store: Arc<dyn LeaseStore>,
+        asked: &Asked,
+    ) -> Vec<String> {
         let listings = AtomicUsize::new(0);
+        let asked = Arc::clone(asked);
         let config = SdkConfig::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
@@ -199,11 +250,27 @@ mod tests {
                 "test", "test", None, None, "test",
             )))
             .http_client(infallible_client_fn(move |request| {
-                let listing = request.headers()["x-amz-target"]
+                let target = request.headers()["x-amz-target"]
                     .to_str()
-                    .is_ok_and(|target| target.ends_with("ListShards"));
-                let first = listing && listings.fetch_add(1, Ordering::Relaxed) == 0;
-                answer(shards, trimmed.filter(|_| !first), &request)
+                    .expect("a target is text");
+                let listing = target.ends_with("ListShards");
+                if target.ends_with("GetShardIterator") {
+                    let body: Value =
+                        serde_json::from_slice(request.body().bytes().expect("a JSON request"))
+                            .expect("a request is JSON");
+                    let of = |field: &str| body[field].as_str().expect("a field").to_owned();
+                    let line = format!("{}:{}", of("ShardId"), of("ShardIteratorType"));
+                    asked.lock().expect("the log").push(line);
+                }
+                // The listings taken so far, this one included.
+                let taken = listings.fetch_add(usize::from(listing), Ordering::Relaxed)
+                    + usize::from(listing);
+                let trimmed = match later {
+                    Listing::Without(id) | Listing::SplitSince(id) if taken > 1 => Some(id),
+                    _ => None,
+                };
+                let split = matches!(later, Listing::Split | Listing::SplitSince(_));
+                answer(shards, trimmed, split && taken <= 1, &request)
             }))
             .build();
         let runtime = Handle::current();
@@ -219,11 +286,13 @@ mod tests {
             .expect("the stream is free");
         let mut subscriber =
             KinesisSubscriber::open(&core, KinesisStream::new("orders"), claim, NoOp).await;
-        subscriber
-            .seeker()
-            .seek(KinesisPosition::horizon())
-            .await
-            .expect("the horizon is granted");
+        if let Some(start) = start {
+            subscriber
+                .seeker()
+                .seek(start)
+                .await
+                .expect("the position is granted");
+        }
         let mut seen = Vec::new();
         let mut stream = std::pin::pin!(subscriber.stream());
         while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
@@ -314,6 +383,8 @@ mod tests {
     struct FencedOnce {
         store: Arc<MemoryLeaseStore>,
         fenced: AtomicBool,
+        /// How many takes of `p` find its lease still held by another instance.
+        held: AtomicUsize,
     }
 
     impl LeaseStore for FencedOnce {
@@ -323,6 +394,10 @@ mod tests {
             owner: &'a str,
             ttl: Duration,
         ) -> BoxFuture<'a, Result<bool, LeaseError>> {
+            if key.shard() == "p" && self.held.load(Ordering::Relaxed) > 0 {
+                self.held.fetch_sub(1, Ordering::Relaxed);
+                return Box::pin(async { Ok(false) });
+            }
             self.store.acquire(key, owner, ttl)
         }
 
@@ -380,6 +455,7 @@ mod tests {
         let fenced = Arc::new(FencedOnce {
             store,
             fenced: AtomicBool::new(false),
+            held: AtomicUsize::new(0),
         });
 
         let seen = replayed(SPLIT, fenced).await;
@@ -400,9 +476,10 @@ mod tests {
         let fenced = Arc::new(FencedOnce {
             store,
             fenced: AtomicBool::new(false),
+            held: AtomicUsize::new(0),
         });
 
-        let seen = replayed_trimming(TRIMMED, Some("p"), Duration::ZERO, fenced).await;
+        let seen = replayed_trimming(TRIMMED, "p", Duration::ZERO, fenced).await;
 
         assert_eq!(seen, ["c1"]);
     }
@@ -412,7 +489,7 @@ mod tests {
         let store = Arc::new(MemoryLeaseStore::default());
         left(&store, "p", None).await;
 
-        let seen = replayed_trimming(TRIMMED, Some("p"), Duration::ZERO, store).await;
+        let seen = replayed_trimming(TRIMMED, "p", Duration::ZERO, store).await;
 
         assert_eq!(seen, ["c1"]);
     }
@@ -427,9 +504,343 @@ mod tests {
         ];
         let store = Arc::new(MemoryLeaseStore::default());
 
-        let seen = replayed_trimming(BACKLOG, Some("p"), Duration::from_secs(1), store).await;
+        let seen = replayed_trimming(BACKLOG, "p", Duration::from_secs(1), store).await;
 
         assert_eq!(seen.len(), 101, "{seen:?}");
         assert_eq!(position(&seen, "c1"), 100, "{seen:?}");
+    }
+
+    /// The ordinary start of a service that lags behind by about the retention period: its
+    /// checkpoint is in the parent, and the parent expires while its records are handed out.
+    /// The parent expires with its first record still in the handler, so its row holds no
+    /// checkpoint that would hold the child back.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_waits_for_a_trimmed_parent_that_has_nothing_settled_yet() {
+        const BACKLOG: &[Recorded] = &[
+            shard("p", &[], true, &["p"; 100]),
+            shard("c", &["p"], false, &["c1"]),
+        ];
+        let store = Arc::new(MemoryLeaseStore::default());
+
+        let later = Listing::SplitSince("p");
+        let handling = Duration::from_secs(30);
+        let seen = delivered(BACKLOG, later, handling, None, store, &Asked::default()).await;
+
+        assert_eq!(seen.len(), 101, "{seen:?}");
+        assert_eq!(position(&seen, "c1"), 100, "{seen:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_child_waits_for_a_trimmed_parent_it_never_had_a_reader_beside() {
+        const BACKLOG: &[Recorded] = &[
+            shard("p", &[], true, &["p"; 100]),
+            shard("c", &["p"], false, &["c1"]),
+        ];
+        let store = Arc::new(MemoryLeaseStore::default());
+        left(&store, "p", Some("0")).await;
+
+        let seen = delivered(
+            BACKLOG,
+            Listing::Without("p"),
+            Duration::from_secs(1),
+            None,
+            store,
+            &Asked::default(),
+        )
+        .await;
+
+        assert_eq!(seen.len(), 101, "{seen:?}");
+        assert_eq!(position(&seen, "c1"), 100, "{seen:?}");
+    }
+
+    /// A split shard: more than the channel holds on the parent, one record on the child.
+    const LAGGING: &[Recorded] = &[
+        shard("p", &[], true, &["p"; 100]),
+        shard("c", &["p"], false, &["c1"]),
+    ];
+
+    fn all_of_the_parent_then_the_child(seen: &[String]) {
+        assert_eq!(seen.len(), 101, "{seen:?}");
+        assert_eq!(position(seen, "c1"), 100, "{seen:?}");
+    }
+
+    /// A row left by an instance that handed records of `p` out and settled none of them.
+    async fn handed_out(store: &MemoryLeaseStore) {
+        let key = LeaseKey::new("orders", "p");
+        let minute = Duration::from_mins(1);
+        assert!(store.acquire(&key, "b", minute).await.expect("acquire"));
+        assert!(
+            store
+                .record_opened_at(&key, "b", "1")
+                .await
+                .expect("record")
+        );
+        store.release(&key, "b").await.expect("release");
+    }
+
+    /// What a subscription with no position delivers over `store`.
+    async fn tailed(
+        shards: &'static [Recorded],
+        later: Listing,
+        handling: Duration,
+        store: Arc<dyn LeaseStore>,
+    ) -> Vec<String> {
+        delivered(shards, later, handling, None, store, &Asked::default()).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_split_while_the_first_record_is_handled_keeps_order_and_loses_nothing() {
+        let store = Arc::new(MemoryLeaseStore::default());
+
+        let seen = tailed(LAGGING, Listing::Split, Duration::from_secs(30), store).await;
+
+        all_of_the_parent_then_the_child(&seen);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_split_of_a_quiet_shard_loses_nothing_of_the_child() {
+        const QUIET: &[Recorded] = &[
+            shard("p", &[], true, &[]),
+            shard("c", &["p"], false, &["c1"]),
+        ];
+        let store = Arc::new(MemoryLeaseStore::default());
+
+        let seen = tailed(QUIET, Listing::Split, Duration::ZERO, store).await;
+
+        assert_eq!(seen, ["c1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_reads_an_unsettled_parent_before_its_child() {
+        let store = Arc::new(MemoryLeaseStore::default());
+        handed_out(&store).await;
+
+        let seen = tailed(LAGGING, Listing::Whole, Duration::from_secs(1), store).await;
+
+        all_of_the_parent_then_the_child(&seen);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_at_the_tip_skips_a_shard_split_before_it_and_never_read() {
+        const OLD: &[Recorded] = &[
+            shard("p", &[], true, &["p1"]),
+            shard("c", &["p"], false, &["c1"]),
+        ];
+        let store = Arc::new(MemoryLeaseStore::default());
+        let asked = Asked::default();
+
+        let seen = delivered(OLD, Listing::Whole, Duration::ZERO, None, store, &asked).await;
+
+        assert_eq!(seen, [""; 0]);
+        let child_opened = asked
+            .lock()
+            .expect("the log")
+            .contains(&"c:LATEST".to_owned());
+        assert!(child_opened, "the child opens at the tip");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_child_follows_a_parent_whose_lease_was_still_held_elsewhere() {
+        let store = Arc::new(MemoryLeaseStore::default());
+        handed_out(&store).await;
+        let store = Arc::new(FencedOnce {
+            store,
+            fenced: AtomicBool::new(true),
+            held: AtomicUsize::new(2),
+        });
+
+        let seen = tailed(LAGGING, Listing::Whole, Duration::from_secs(1), store).await;
+
+        all_of_the_parent_then_the_child(&seen);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_child_follows_a_parent_whose_first_reader_gave_up() {
+        let store = Arc::new(FencedOnce {
+            store: Arc::new(MemoryLeaseStore::default()),
+            fenced: AtomicBool::new(false),
+            held: AtomicUsize::new(0),
+        });
+
+        let seen = tailed(LAGGING, Listing::Split, Duration::from_secs(1), store).await;
+
+        all_of_the_parent_then_the_child(&seen);
+    }
+
+    /// The service stopped after `p` was read to its end, and `c` was split before it started
+    /// again: `c` continues the reading of `p`, so `g` waits for it like any child.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_reads_an_unread_child_of_a_finished_parent_before_its_own_children() {
+        const RESPLIT: &[Recorded] = &[
+            shard("p", &[], true, &["p1"]),
+            shard("c", &["p"], true, &["c1"]),
+            shard("g", &["c"], false, &["g1"]),
+        ];
+        let store = Arc::new(MemoryLeaseStore::default());
+        left(&store, "p", Some(SHARD_END)).await;
+
+        let seen = tailed(RESPLIT, Listing::Whole, Duration::from_secs(1), store).await;
+
+        assert_eq!(seen, ["c1", "g1"]);
+    }
+
+    /// What the stream holds once retention has removed `p`, split into `c` before.
+    const PARENT_EXPIRED: &[Recorded] = &[shard("c", &["p"], false, &["c1"])];
+
+    /// The service fell behind retention: the rest of `p` is gone, but `c` still holds what
+    /// follows it, and a start at the tip of `c` would skip that.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_of_an_expired_parent_read_in_part_opens_at_its_beginning() {
+        let settled = Arc::new(MemoryLeaseStore::default());
+        left(&settled, "p", Some("1")).await;
+        let unsettled = Arc::new(MemoryLeaseStore::default());
+        handed_out(&unsettled).await;
+
+        for store in [settled, unsettled] {
+            let seen = tailed(PARENT_EXPIRED, Listing::Whole, Duration::ZERO, store).await;
+
+            assert_eq!(seen, ["c1"]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_child_of_an_expired_parent_nobody_read_opens_at_the_tip() {
+        let store = Arc::new(MemoryLeaseStore::default());
+
+        let seen = tailed(PARENT_EXPIRED, Listing::Whole, Duration::ZERO, store).await;
+
+        assert_eq!(seen, [""; 0]);
+    }
+
+    /// As above with `c` split too: `c` continues the reading of `p`, so `g` waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_child_of_an_expired_parent_read_in_part_is_read_before_its_own_children() {
+        const RESPLIT: &[Recorded] = &[
+            shard("c", &["p"], true, &["c1"]),
+            shard("g", &["c"], false, &["g1"]),
+        ];
+        let store = Arc::new(MemoryLeaseStore::default());
+        left(&store, "p", Some("1")).await;
+
+        let seen = tailed(RESPLIT, Listing::Whole, Duration::from_secs(1), store).await;
+
+        assert_eq!(seen, ["c1", "g1"]);
+    }
+
+    /// `a` is read here, `p` by another instance, and `c`, a child of `p`, waits here for it. `c`
+    /// holds `c-old`, and `c-new` once `published` says so.
+    fn waiting_child(published: bool, request: &http::Request<SdkBody>) -> http::Response<SdkBody> {
+        const SHARDS: &[Recorded] = &[
+            shard("a", &[], false, &["a1"]),
+            shard("p", &[], true, &["p1"]),
+            shard("c", &["p"], false, &["c-old", "c-new"]),
+        ];
+        let target = request.headers()["x-amz-target"]
+            .to_str()
+            .expect("a target is text");
+        let body: Value = serde_json::from_slice(request.body().bytes().expect("a JSON request"))
+            .expect("a request is JSON");
+        let end = if published { 2 } else { 1 };
+        let answer = if target.ends_with("GetShardIterator") && body["ShardId"] == "c" {
+            let from = match body["ShardIteratorType"].as_str() {
+                Some("LATEST") => end,
+                Some("AT_SEQUENCE_NUMBER") => {
+                    let sequence = body["StartingSequenceNumber"].as_str().expect("a sequence");
+                    sequence.parse::<usize>().expect("a number") - 1
+                }
+                _ => 0,
+            };
+            json!({ "ShardIterator": format!("c@{from}") })
+        } else if let Some(from) = body["ShardIterator"]
+            .as_str()
+            .and_then(|iterator| iterator.strip_prefix("c@"))
+        {
+            let from: usize = from.parse().expect("a number");
+            let records: Vec<Value> = (from..end)
+                .map(|index| {
+                    json!({
+                        "SequenceNumber": format!("{}", index + 1),
+                        "Data": base64::encode(SHARDS[2].records[index]),
+                        "PartitionKey": "k",
+                    })
+                })
+                .collect();
+            json!({ "Records": records, "NextShardIterator": format!("c@{end}") })
+        } else {
+            return answer(SHARDS, None, false, request);
+        };
+        http::Response::builder()
+            .header("content-type", "application/x-amz-json-1.1")
+            .body(SdkBody::from(answer.to_string()))
+            .expect("a response builds")
+    }
+
+    /// A seek to the tip that a waiting child took: what is published to the child after the seek
+    /// returned arrives once its turn comes, and what it held before the seek does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_to_the_tip_keeps_what_reaches_a_waiting_child_after_it() {
+        let store = Arc::new(MemoryLeaseStore::default());
+        // The other instance has handed out a record of the parent and still reads it.
+        left(&store, "p", None).await;
+        let parent = LeaseKey::new("orders", "p");
+        assert!(
+            store
+                .record_opened_at(&parent, "b", "1")
+                .await
+                .expect("record")
+        );
+        let published = Arc::new(AtomicBool::new(false));
+        let service = Arc::clone(&published);
+        let config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "test", "test", None, None, "test",
+            )))
+            .http_client(infallible_client_fn(move |request| {
+                waiting_child(service.load(Ordering::Relaxed), &request)
+            }))
+            .build();
+        let runtime = Handle::current();
+        let core = Arc::new(Core {
+            client: RuntimeClients::homed(config, Overrides::default(), &runtime),
+            store: Arc::clone(&store) as Arc<dyn LeaseStore>,
+            owner: "instance-a".to_owned(),
+            closed: false.into(),
+            runtime,
+        });
+        let claim = Arc::new(ReadStreams::default())
+            .claim("orders")
+            .expect("the stream is free");
+        let mut subscriber =
+            KinesisSubscriber::open(&core, KinesisStream::new("orders"), claim, NoOp).await;
+        let seeker = subscriber.seeker();
+        seeker
+            .seek(KinesisPosition::horizon())
+            .await
+            .expect("the horizon is granted");
+        let mut stream = std::pin::pin!(subscriber.stream());
+        let first = stream.next().await.expect("open").expect("a delivery");
+        assert_eq!(first.payload(), b"a1");
+        first.ack().await.expect("the checkpoint is written");
+        // The coordinator has taken the child by now.
+        sleep(Duration::from_secs(1)).await;
+
+        seeker
+            .seek(KinesisPosition::latest())
+            .await
+            .expect("the tip is granted");
+        published.store(true, Ordering::Relaxed);
+        // The other instance finishes the parent.
+        sleep(Duration::from_secs(10)).await;
+        left(&store, "p", Some(SHARD_END)).await;
+
+        let mut seen = Vec::new();
+        while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
+            let delivery = delivery.expect("a delivery");
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            delivery.ack().await.expect("the checkpoint is written");
+        }
+        assert_eq!(seen, ["c-new"]);
     }
 }
