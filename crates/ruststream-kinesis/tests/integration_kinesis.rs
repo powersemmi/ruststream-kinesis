@@ -163,7 +163,8 @@ async fn roundtrip_preserves_payload_headers_and_partition_key() {
     };
     let connected = connect(&endpoint).await;
 
-    let stream_name = unique("roundtrip");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("roundtrip"));
     let mut subscriber = from_horizon(&stream_name)
         .subscribe(&connected)
         .await
@@ -213,7 +214,8 @@ async fn a_subscription_opened_from_another_runtime_outlives_it() {
         return;
     };
     let connected = connect(&endpoint).await;
-    let stream_name = unique("foreign-runtime");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("foreign-runtime"));
     let opening = from_horizon(&stream_name);
 
     let mut subscriber = thread::scope(|scope| {
@@ -269,7 +271,8 @@ async fn a_step_puts_the_partition_key_on_the_record() {
     };
     let connected = connect(&endpoint).await;
 
-    let stream_name = unique("keyed");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("keyed"));
     let mut subscriber = from_horizon(&stream_name)
         .subscribe(&connected)
         .await
@@ -306,7 +309,8 @@ async fn checkpoints_resume_where_acknowledgement_stopped() {
     let leases = Arc::new(ReleaseWatch::default());
     let connected = connect_watching(&endpoint, &leases).await;
 
-    let stream_name = unique("resume");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("resume"));
     let publisher = connected.publisher();
 
     // First pass: consume and acknowledge two records.
@@ -371,7 +375,8 @@ async fn an_unacknowledged_record_replays_on_the_next_lease() {
     let leases = Arc::new(ReleaseWatch::default());
     let connected = connect_watching(&endpoint, &leases).await;
 
-    let stream_name = unique("replay");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("replay"));
     let publisher = connected.publisher();
 
     // The first record is acknowledged, so it checkpoints; the second is not, which wedges
@@ -448,7 +453,8 @@ async fn a_dropped_record_is_retired_and_never_comes_back() {
     let leases = Arc::new(ReleaseWatch::default());
     let connected = connect_watching(&endpoint, &leases).await;
 
-    let stream_name = unique("dropped");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("dropped"));
     let publisher = connected.publisher();
 
     {
@@ -523,7 +529,8 @@ async fn a_kpl_aggregated_record_is_refused_and_the_shard_reads_on() {
     };
     let connected = connect(&endpoint).await;
 
-    let stream_name = unique("aggregated");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("aggregated"));
     let mut subscriber = from_horizon(&stream_name)
         .subscribe(&connected)
         .await
@@ -575,7 +582,8 @@ async fn a_publish_to_a_missing_stream_names_the_stream() {
     };
     let connected = connect(&endpoint).await;
 
-    let missing = unique("absent-publish");
+    let streams = live::Streams::default();
+    let missing = streams.own(unique("absent-publish"));
     let failure = connected
         .publisher()
         .publish(OutgoingMessage::new(&missing, b"nowhere".as_slice()), None)
@@ -603,7 +611,8 @@ async fn a_subscription_on_a_missing_stream_is_refused_when_it_opens() {
     };
     let connected = connect(&endpoint).await;
 
-    let missing = unique("absent-subscribe");
+    let streams = live::Streams::default();
+    let missing = streams.own(unique("absent-subscribe"));
     let refused = KinesisStream::new(missing.as_str())
         .subscribe(&connected)
         .await
@@ -642,7 +651,8 @@ async fn a_second_subscription_to_one_stream_is_refused_when_it_opens() {
         return;
     };
     let connected = connect(&endpoint).await;
-    let stream_name = unique("twice");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("twice"));
 
     let mut first = from_horizon(&stream_name)
         .subscribe(&connected)
@@ -702,7 +712,8 @@ async fn the_policy_key_and_the_spreading_fallback_reach_the_record() {
     };
     let connected = connect(&endpoint).await;
 
-    let stream_name = unique("ladder");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("ladder"));
     let mut subscriber = from_horizon(&stream_name)
         .subscribe(&connected)
         .await

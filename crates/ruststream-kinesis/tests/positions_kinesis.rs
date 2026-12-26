@@ -175,7 +175,8 @@ async fn the_trim_horizon_replays_a_backlog_the_subscription_never_saw() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("horizon");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("horizon"));
     provision(&client, &stream_name, 1).await;
 
     let connected = connect(&endpoint).await;
@@ -221,7 +222,8 @@ async fn the_tip_skips_the_backlog_and_takes_only_what_follows() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("latest");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("latest"));
     provision(&client, &stream_name, 1).await;
 
     let connected = connect(&endpoint).await;
@@ -279,7 +281,8 @@ async fn a_timestamp_opens_the_subscription_at_the_instant_it_names() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("timestamp");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("timestamp"));
     provision(&client, &stream_name, 1).await;
 
     let connected = connect(&endpoint).await;
@@ -340,7 +343,8 @@ async fn a_position_on_a_shard_this_instance_does_not_own_is_refused() {
         return;
     };
     let client = observer(&endpoint).await;
-    let stream_name = unique("unowned");
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("unowned"));
     provision(&client, &stream_name, 1).await;
 
     let connected = connect(&endpoint).await;

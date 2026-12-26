@@ -81,10 +81,11 @@ pub(crate) enum Reader {
     FanOut,
 }
 
-/// A stream of this run's own, deleted by the test that made it.
+/// A stream of this run's own, deleted when the test that made it ends.
 pub(crate) struct Stream {
     pub(crate) client: aws_sdk_kinesis::Client,
     pub(crate) name: String,
+    _owned: live::Streams,
 }
 
 impl Stream {
@@ -96,7 +97,8 @@ impl Stream {
             .load()
             .await;
         let client = aws_sdk_kinesis::Client::new(&config);
-        let name = format!("split-{name}-{}", std::process::id());
+        let owned = live::Streams::default();
+        let name = owned.own(format!("split-{name}-{}", std::process::id()));
         client
             .create_stream()
             .stream_name(&name)
@@ -104,7 +106,11 @@ impl Stream {
             .send()
             .await
             .expect("the stack creates the stream");
-        let stream = Self { client, name };
+        let stream = Self {
+            client,
+            name,
+            _owned: owned,
+        };
         stream.settled().await;
         stream
     }
@@ -164,16 +170,6 @@ impl Stream {
             .records()[0]
             .sequence_number()
             .to_owned()
-    }
-
-    pub(crate) async fn delete(self) {
-        self.client
-            .delete_stream()
-            .stream_name(&self.name)
-            .enforce_consumer_deletion(true)
-            .send()
-            .await
-            .expect("the stack deletes the stream");
     }
 }
 
@@ -298,7 +294,6 @@ async fn a_start_at_the_horizon_reads_a_split_parent_before_its_children() {
     .await;
 
     let parent = checkpoint(&leases, &stream).await;
-    stream.delete().await;
     assert_in_order(&ids, 0..PARENT + 5, parent.as_deref());
     assert_eq!(parent.as_deref(), Some(SHARD_END));
 }
@@ -334,7 +329,6 @@ async fn a_start_at_the_horizon_reads_two_generations_of_splits_in_order() {
     .await;
 
     let parent = checkpoint(&leases, &stream).await;
-    stream.delete().await;
     assert_in_order(&ids, 0..2 * PARENT + 5, parent.as_deref());
 }
 
@@ -374,7 +368,6 @@ async fn a_restart_at_the_horizon_reads_the_finished_parent_again() {
     )
     .await;
 
-    stream.delete().await;
     assert_in_order(&first, 0..PARENT + 5, parent.as_deref());
     assert_in_order(&again, 0..PARENT + 5, parent.as_deref());
     assert_in_order(&tip, PARENT + 5..PARENT + 6, parent.as_deref());
@@ -429,7 +422,6 @@ async fn a_start_at_the_horizon_replays_the_children_of_a_half_read_parent() {
 
     let again = run().await;
 
-    stream.delete().await;
     assert_in_order(&first, 0..PARENT + 5, None);
     assert_in_order(&again, 0..PARENT + 5, Some(&half));
 }
@@ -506,7 +498,6 @@ async fn a_parent_wrongly_marked_finished_comes_back_with_a_start_at_the_horizon
     .await;
 
     let parent = checkpoint(&leases, &stream).await;
-    stream.delete().await;
     assert!(
         sought.contains(&PARENT) && sought.iter().all(|id| *id >= PARENT),
         "a seek moves the live children and leaves the finished parent: {sought:?}"
@@ -545,7 +536,6 @@ async fn timestamp_inside_the_parent(name: &str) {
     .await;
 
     let parent = checkpoint(&leases, &stream).await;
-    stream.delete().await;
     assert_in_order(&ids, 5..PARENT + 5, parent.as_deref());
     assert_eq!(parent.as_deref(), Some(SHARD_END));
 }
@@ -586,7 +576,6 @@ async fn timestamp_past_the_parent(name: &str) {
     .await;
 
     let parent = checkpoint(&leases, &stream).await;
-    stream.delete().await;
     assert_in_order(&ids, 5..10, parent.as_deref());
     assert_eq!(parent.as_deref(), Some(SHARD_END));
 }
@@ -620,7 +609,6 @@ async fn latest(reader: Reader, name: &str) {
     .await;
 
     let parent = checkpoint(&leases, &stream).await;
-    stream.delete().await;
     assert_in_order(&ids, 10..13, parent.as_deref());
     assert_eq!(parent.as_deref(), Some(SHARD_END));
 }
@@ -652,7 +640,6 @@ async fn a_fan_out_start_at_the_tip_skips_a_split_parent() {
     )
     .await;
 
-    stream.delete().await;
     assert_in_order(&ids, 10..13, None);
 }
 
@@ -681,6 +668,5 @@ async fn a_fan_out_start_at_the_horizon_holds_the_child_while_the_parent_is_read
     )
     .await;
 
-    stream.delete().await;
     assert_in_order(&ids, 0..PARENT, None);
 }

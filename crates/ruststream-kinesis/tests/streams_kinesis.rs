@@ -161,8 +161,9 @@ async fn each_stream_resumes_from_its_own_checkpoint() {
         return;
     };
     let leases = Arc::new(MemoryLeaseStore::new());
-    let first = unique("resume-first");
-    let second = unique("resume-second");
+    let streams = live::Streams::default();
+    let first = streams.own(unique("resume-first"));
+    let second = streams.own(unique("resume-second"));
 
     let connected = connect_with(&endpoint, &leases).await;
     let mut first_subscriber = from_horizon(&connected, &first).await;
@@ -216,8 +217,9 @@ async fn a_shard_finished_on_one_stream_leaves_the_other_stream_readable() {
     };
     let client = observer(&endpoint).await;
     let leases = Arc::new(MemoryLeaseStore::new());
-    let finished = unique("finished");
-    let other = unique("other");
+    let streams = live::Streams::default();
+    let finished = streams.own(unique("finished"));
+    let other = streams.own(unique("other"));
 
     let connected = connect_with(&endpoint, &leases).await;
     let mut finished_subscriber = from_horizon(&connected, &finished).await;
