@@ -30,6 +30,7 @@ use crate::error::{KinesisError, sdk_err};
 use crate::lease::{LeaseKey, SHARD_END};
 use crate::message::{KPL_MAGIC, Received, SettleVia, Settlement};
 use crate::renewal::{Halt, LeaseKeeper, Lost};
+use crate::reposition::{Moved, Seeks};
 use crate::subscriber::{KinesisSeeker, SeekBus, ShardSeek, Stamped, Subscription, lease_error};
 use crate::track::Watermark;
 
@@ -85,8 +86,25 @@ enum Stop {
 enum Session {
     /// The service ended it, or it broke: subscribe again from where it stopped.
     Ended,
-    /// A seek asks for another position.
+    /// A granted seek asks for another position.
+    Seek(Moved),
+}
+
+/// What ended a wait for the next event.
+enum Woke<Event> {
     Seek(ShardSeek),
+    Renew,
+    Event(Event),
+}
+
+/// What one event left to do.
+enum Delivered {
+    /// The shard goes on.
+    More,
+    /// It was the last event of a closed shard.
+    End,
+    /// A seek was granted with records of the event still to hand out.
+    Moved(Moved),
 }
 
 /// Reads one shard as the subscription's consumer until the shard ends, the lease is lost or the
@@ -99,7 +117,7 @@ pub(crate) async fn read_shard(
     subscription: Arc<Subscription>,
     lease: Arc<LeaseKey>,
     gate: Arc<AtomicU64>,
-    seeks: mpsc::UnboundedReceiver<ShardSeek>,
+    commands: mpsc::UnboundedReceiver<ShardSeek>,
     lineage: Lineage,
     rewind: Option<ShardStart>,
     started: Option<oneshot::Sender<()>>,
@@ -108,6 +126,7 @@ pub(crate) async fn read_shard(
         bus: Arc::clone(&subscription.bus),
         shard: Arc::clone(lease.shard_shared()),
     };
+    let seeks = Seeks::new(&subscription.client, &lease, &gate, commands);
     let mut shard = ShardRead {
         seeker: KinesisSeeker::shards(Arc::clone(&subscription.bus)),
         fan_out: &fan_out,
@@ -134,7 +153,8 @@ pub(crate) async fn read_shard(
         Ok(Some(start)) => shard.run(start, started).await,
         Ok(None) => return None,
         Err(err) => {
-            drop(started);
+            // A seek waiting for this reader is answered now, not after the report found room.
+            drop((started, shard.seeks));
             let _ = subscription.out.send(Stamped::unstamped(Err(err))).await;
             return shard.reading.rewind;
         }
@@ -160,7 +180,7 @@ struct ShardRead<'a> {
     subscription: &'a Subscription,
     lease: &'a Arc<LeaseKey>,
     gate: &'a Arc<AtomicU64>,
-    seeks: mpsc::UnboundedReceiver<ShardSeek>,
+    seeks: Seeks<'a>,
     /// Every record carries a clone, so a handler can reposition the subscription.
     seeker: KinesisSeeker,
     tracker: Arc<Watermark>,
@@ -233,13 +253,13 @@ impl ShardRead<'_> {
         started: &mut Option<oneshot::Sender<()>>,
         landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
     ) -> Result<(), Stop> {
-        self.take_seeks(position, landing);
+        self.take_seeks(position, landing).await;
         if let Some(at) = self.subscribed_at {
             self.pause_until(at + RESUBSCRIBE_GAP).await?;
-            self.take_seeks(position, landing);
+            self.take_seeks(position, landing).await;
         }
         // Every record of this subscription is stamped with the generation it opened under, so a
-        // seek, which bumps the gate before it reaches the reader, makes them all stale.
+        // granted seek, which bumps the gate, makes them all stale.
         let epoch = self.gate.load(Ordering::Acquire);
         let subscribed = self.subscribe(position).await;
         // The position is fixed now, so a tip this shard opens at is the one `subscribe`
@@ -247,26 +267,33 @@ impl ShardRead<'_> {
         drop(started.take());
         let output = match subscribed {
             Ok(output) => output,
-            Err(err) => return self.refused(err).await,
+            Err(err) => {
+                if let Some(moved) = self.refused(err, landing).await? {
+                    *position = self.reposition(moved, landing);
+                }
+                return Ok(());
+            }
         };
         self.subscribed_at = Some(Instant::now());
         for done in landing.drain(..) {
             let _ = done.send(Ok(()));
         }
-        if let Session::Seek(seek) = self.session(output, epoch, position).await? {
-            *position = self.reposition(seek, landing);
+        if let Session::Seek(moved) = self.session(output, epoch, position).await? {
+            *position = self.reposition(moved, landing);
         }
         Ok(())
     }
 
     /// Takes the seeks that arrived while no subscription was open; the last one wins.
-    fn take_seeks(
+    async fn take_seeks(
         &mut self,
         position: &mut ShardStart,
         landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
     ) {
-        while let Ok(seek) = self.seeks.try_recv() {
-            *position = self.reposition(seek, landing);
+        while let Some(seek) = self.seeks.try_recv() {
+            if let Some(moved) = self.seeks.apply(seek).await {
+                *position = self.reposition(moved, landing);
+            }
         }
     }
 
@@ -274,18 +301,18 @@ impl ShardRead<'_> {
     /// there opens.
     fn reposition(
         &mut self,
-        seek: ShardSeek,
+        moved: Moved,
         landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
     ) -> ShardStart {
         self.tracker = Arc::new(Watermark::default());
         // A sought position is a reading of its own: its first record becomes the place the
         // shard's next owner opens at.
         self.reading = Reading {
-            rewind: rewind_to(&seek.start),
+            rewind: rewind_to(&moved.start),
             unrecorded: true,
         };
-        landing.push(seek.done);
-        seek.start
+        landing.push(moved.done);
+        moved.start
     }
 
     async fn subscribe(
@@ -306,25 +333,37 @@ impl ShardRead<'_> {
 
     /// Answers a refused subscription: waits as the service asks, reports what waiting does not
     /// cure, and hands the shard back when the stream or the consumer is gone.
-    async fn refused(&mut self, failure: SubscribeFailure) -> Result<(), Stop> {
+    ///
+    /// `Some` is a seek granted while a report waited for room. While `landing` holds seeks,
+    /// failures are logged rather than put on the subscription's stream: the handler that would
+    /// make room there is one of those waiting.
+    async fn refused(
+        &mut self,
+        failure: SubscribeFailure,
+        landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
+    ) -> Result<Option<Moved>, Stop> {
         let err = match failure {
             SubscribeFailure::Service(err) => {
                 // Boxed: a refusal is the cold path, and the error is large.
                 let err = *err;
                 let service = err.as_service_error();
                 if service.is_some_and(SubscribeToShardError::is_limit_exceeded_exception) {
-                    return self.pause_until(Instant::now() + LIMIT_PAUSE).await;
+                    self.pause_until(Instant::now() + LIMIT_PAUSE).await?;
+                    return Ok(None);
                 }
                 // A subscription of this consumer to this shard is still open, or was opened
                 // under five seconds ago, by an instance that held the shard before: the next
                 // attempt waits that out.
                 if service.is_some_and(SubscribeToShardError::is_resource_in_use_exception) {
-                    return self.pause_until(Instant::now() + RESUBSCRIBE_GAP).await;
+                    self.pause_until(Instant::now() + RESUBSCRIBE_GAP).await?;
+                    return Ok(None);
                 }
                 let gone =
                     service.is_some_and(SubscribeToShardError::is_resource_not_found_exception);
                 let err = self.read_error(sdk_err(&err));
                 if gone {
+                    // Dropped first: those callers get an error before the report waits.
+                    landing.clear();
                     self.report(err).await?;
                     return Err(Stop::Gone);
                 }
@@ -332,9 +371,20 @@ impl ShardRead<'_> {
             }
             SubscribeFailure::Request(reason) => self.read_error(reason),
         };
-        self.report(err).await?;
+        let moved = if landing.is_empty() {
+            self.report(err).await?
+        } else {
+            tracing::warn!(
+                stream = self.stream(),
+                shard = self.shard(),
+                error = %DisplayErrorContext(&err),
+                "the subscription a seek waits for did not open; trying again",
+            );
+            None
+        };
         self.failed()?;
-        self.pause_until(Instant::now() + FAILURE_PAUSE).await
+        self.pause_until(Instant::now() + FAILURE_PAUSE).await?;
+        Ok(moved)
     }
 
     /// Counts a failed subscription, and gives up after too many in a row.
@@ -361,21 +411,32 @@ impl ShardRead<'_> {
             let woke = tokio::select! {
                 biased;
                 () = out.closed() => return Err(Stop::Closed),
-                Some(seek) = self.seeks.recv() => return Ok(Session::Seek(seek)),
-                () = sleep_until(renew_at) => None,
+                seek = self.seeks.recv() => Woke::Seek(seek),
+                () = sleep_until(renew_at) => Woke::Renew,
                 // Cancel-safe: the receiver keeps every byte it has read in itself, and the only
                 // await inside it is the body's next frame.
-                event = events.recv() => Some(event),
+                event = events.recv() => Woke::Event(event),
             };
-            let Some(event) = woke else {
-                self.renew().await?;
-                continue;
+            let event = match woke {
+                Woke::Event(event) => event,
+                Woke::Renew => {
+                    self.renew().await?;
+                    continue;
+                }
+                // Outside the select, so nothing cancels the request that grants it. A refused
+                // seek leaves this subscription open where it is.
+                Woke::Seek(seek) => match self.seeks.apply(seek).await {
+                    Some(moved) => return Ok(Session::Seek(moved)),
+                    None => continue,
+                },
             };
             match event {
                 Ok(Some(SubscribeToShardEventStream::SubscribeToShardEvent(event))) => {
                     self.failures = 0;
-                    if self.deliver(event, epoch, position).await? {
-                        return Err(self.finish().await);
+                    match self.deliver(event, epoch, position).await? {
+                        Delivered::More => {}
+                        Delivered::End => return Ok(Session::Seek(self.finish().await?)),
+                        Delivered::Moved(moved) => return Ok(Session::Seek(moved)),
                     }
                 }
                 // An event type this SDK does not know carries nothing the reader needs.
@@ -403,33 +464,35 @@ impl ShardRead<'_> {
         }
     }
 
-    /// Hands one event's records to the subscription and moves the position past them. `true`
-    /// when the event is the last one of a closed shard.
+    /// Hands one event's records to the subscription and moves the position past them. A seek
+    /// granted on the way leaves the rest of the event behind.
     async fn deliver(
         &mut self,
         mut event: SubscribeToShardEvent,
         epoch: u64,
         position: &mut ShardStart,
-    ) -> Result<bool, Stop> {
+    ) -> Result<Delivered, Stop> {
         // The records and the continuation are moved out of the event: each delivery keeps the
         // data the SDK decoded rather than a copy of it.
         for record in mem::take(&mut event.records) {
-            self.forward(record, epoch).await?;
+            if let Some(moved) = self.forward(record, epoch).await? {
+                return Ok(Delivered::Moved(moved));
+            }
         }
         let continuation = mem::take(&mut event.continuation_sequence_number);
         // The last event of a closed shard has no continuation; it names the shard's children,
         // which the coordinator starts on its next listing once this end is checkpointed.
         if continuation.is_empty() {
-            return Ok(true);
+            return Ok(Delivered::End);
         }
         if continuation != NO_CONTINUATION {
             *position = ShardStart::After(continuation);
         }
-        Ok(false)
+        Ok(Delivered::More)
     }
 
     /// One record, the way the polling reader hands it out.
-    async fn forward(&mut self, record: Record, epoch: u64) -> Result<(), Stop> {
+    async fn forward(&mut self, record: Record, epoch: u64) -> Result<Option<Moved>, Stop> {
         if self.reading.rewind.is_none() {
             // Opened at the tip: the first record read is where it started.
             self.reading.rewind = Some(ShardStart::At(record.sequence_number().to_owned()));
@@ -480,11 +543,12 @@ impl ShardRead<'_> {
             .await
     }
 
-    /// Puts one item into the delivery channel, renewing the lease while the channel is full.
-    async fn send(&mut self, item: Stamped) -> Result<(), Stop> {
+    /// Puts one item into the delivery channel, renewing the lease and serving seeks while the
+    /// channel is full. `Some` is a granted seek, which drops the item.
+    async fn send(&mut self, item: Stamped) -> Result<Option<Moved>, Stop> {
         let out = &self.subscription.out;
-        self.keeper
-            .send(out, item)
+        self.seeks
+            .send(&mut self.keeper, out, item)
             .await
             .map_err(|halt| match halt {
                 Halt::Closed => Stop::Closed,
@@ -493,7 +557,7 @@ impl ShardRead<'_> {
     }
 
     /// Reports an error on the subscription's stream.
-    async fn report(&mut self, err: KinesisError) -> Result<(), Stop> {
+    async fn report(&mut self, err: KinesisError) -> Result<Option<Moved>, Stop> {
         self.send(Stamped::unstamped(Err(err))).await
     }
 
@@ -533,17 +597,28 @@ impl ShardRead<'_> {
     }
 
     /// At the end of a closed shard: waits until every record settles, then checkpoints the end
-    /// so the coordinator starts the shard's children.
-    async fn finish(&mut self) -> Stop {
+    /// so the coordinator starts the shard's children, and stops the reader. `Ok` is a seek
+    /// granted while waiting, which reads the closed shard again.
+    async fn finish(&mut self) -> Result<Moved, Stop> {
+        let subscription = self.subscription;
         while !self.tracker.drained() {
-            if let Err(stop) = self.pause_until(Instant::now() + DRAIN_CHECK).await {
-                return stop;
+            let seek = tokio::select! {
+                biased;
+                () = subscription.out.closed() => return Err(Stop::Closed),
+                seek = self.seeks.recv() => Some(seek),
+                () = tokio::time::sleep(DRAIN_CHECK) => None,
+            };
+            if let Some(seek) = seek
+                && let Some(moved) = self.seeks.apply(seek).await
+            {
+                return Ok(moved);
             }
+            self.renew().await?;
         }
-        let (store, owner) = (&self.subscription.store, &self.subscription.owner);
+        let (store, owner) = (&subscription.store, &subscription.owner);
         let _ = store.checkpoint(self.lease, owner, SHARD_END).await;
         let _ = store.release(self.lease, owner).await;
-        Stop::Finished
+        Err(Stop::Finished)
     }
 
     /// Hands the shard back as `stop` requires, and says where its next reader opens.
@@ -614,7 +689,7 @@ mod tests {
     use crate::clients::{Overrides, RuntimeClients};
     use crate::envelope::NoOp;
     use crate::fan_out::recordings::{
-        Frame, refused, replay_client, starting_positions, subscription,
+        Frame, json, refused, replay_client, starting_positions, subscription,
     };
     use crate::lease::{LeaseError, LeaseState, LeaseStore, MemoryLeaseStore};
     use crate::message::KinesisMessage;
@@ -685,13 +760,17 @@ mod tests {
         }
     }
 
+    /// The iterator the service hands out for a position it grants.
+    fn granted() -> ReplayEvent {
+        json(200, r#"{"ShardIterator":"at-the-sought-position"}"#)
+    }
+
     /// One fan-out reader on one leased shard, answered by recorded responses.
     struct Reader {
         replay: StaticReplayClient,
         store: Arc<Counted>,
         key: Arc<LeaseKey>,
         deliveries: mpsc::Receiver<Stamped>,
-        gate: Arc<AtomicU64>,
         seeks: mpsc::UnboundedSender<ShardSeek>,
         task: JoinHandle<Option<ShardStart>>,
     }
@@ -742,7 +821,7 @@ mod tests {
                 fan_out,
                 subscription,
                 Arc::clone(&key),
-                Arc::clone(&gate),
+                gate,
                 seek_rx,
                 Lineage::Opens,
                 None,
@@ -753,7 +832,6 @@ mod tests {
                 store,
                 key,
                 deliveries,
-                gate,
                 seeks,
                 task,
             }
@@ -939,18 +1017,51 @@ mod tests {
         assert_eq!(starting_positions(&reader.replay), ["LATEST", "LATEST"]);
     }
 
+    /// A closed shard waits for its records to settle, and a seek made meanwhile, from the
+    /// handler of one of them, has to be taken: that record settles only after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_lands_while_a_closed_shard_drains() {
+        let mut reader = Reader::start(
+            vec![
+                subscription(&[Frame::Event(&[("101", "a")], None)]),
+                granted(),
+                subscription(&[Frame::Event(&[("101", "a")], None)]),
+            ],
+            8,
+        )
+        .await;
+        // Held, as the handler that seeks holds its own delivery.
+        let _held = reader.next().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let (done, landed) = oneshot::channel();
+        reader
+            .seeks
+            .send(ShardSeek {
+                start: ShardStart::Stream(StreamStart::Horizon),
+                done,
+            })
+            .expect("the reader takes seeks");
+        let answered = tokio::time::timeout(Duration::from_secs(600), landed).await;
+        assert!(
+            matches!(answered, Ok(Ok(Ok(())))),
+            "the seek has not landed within ten minutes; the lease was renewed {} times",
+            reader.store.renewals.load(Ordering::Relaxed),
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_seek_resubscribes_at_the_sought_position_and_lands_with_it() {
         let mut reader = Reader::start(
             vec![
                 subscription(&[Frame::Event(&[("101", "a")], Some("101"))]),
+                granted(),
                 subscription(&[Frame::Event(&[("100", "z")], None)]),
             ],
             8,
         )
         .await;
         assert_eq!(reader.ack_next().await, b"a");
-        reader.gate.fetch_add(1, Ordering::Release);
         let (done, landed) = oneshot::channel();
         reader
             .seeks
@@ -968,6 +1079,39 @@ mod tests {
         assert_eq!(
             starting_positions(&reader.replay),
             ["LATEST", "TRIM_HORIZON"]
+        );
+    }
+
+    /// While a seek waits for its subscription, nothing takes a delivery: the handler that would
+    /// is the one waiting. A subscription that fails meanwhile is retried without a report that
+    /// would wait for room.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_lands_after_a_failed_subscription_with_the_channel_full() {
+        let reader = Reader::start(
+            vec![
+                subscription(&[Frame::Event(&[("101", "a"), ("102", "b")], Some("102"))]),
+                granted(),
+                refused("InternalFailureException"),
+                subscription(&[Frame::Event(&[("101", "a")], None)]),
+            ],
+            1,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (done, landed) = oneshot::channel();
+        reader
+            .seeks
+            .send(ShardSeek {
+                start: ShardStart::Stream(StreamStart::Horizon),
+                done,
+            })
+            .expect("the reader takes seeks");
+
+        let answered = tokio::time::timeout(Duration::from_secs(600), landed).await;
+
+        assert!(
+            matches!(answered, Ok(Ok(Ok(())))),
+            "the seek has not landed"
         );
     }
 

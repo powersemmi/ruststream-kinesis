@@ -14,6 +14,7 @@ A handler moves its running subscription through the [`SeekHandle`](api:ruststre
 `Ctx<SeekHandle>` binds a [`KinesisSeeker`](api:ruststream_kinesis::KinesisSeeker) for the subscription the delivery came from.
 Its `seek(position)` takes a [`KinesisPosition`](./index.md) and returns once the shards it moves read from there.
 The horizon, the tip and a timestamp move every shard this instance reads.
+Such a seek is not atomic: one shard may refuse while the others have moved, and the call returns the error.
 A sequence position moves only the shard it names, and that shard needs a live reader in this instance: a shard another instance reads, or one already finished, is refused with [`KinesisError::Read`](api:ruststream_kinesis::KinesisError::Read).
 [`Ctx<Position>`](../context/index.md) gives the delivery's own sequence position to aim with.
 
