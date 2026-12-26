@@ -12,13 +12,13 @@ use std::future;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aws_sdk_kinesis::error::DisplayErrorContext;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::cursor::{PassedOver, ShardStart, iterator_at};
 use crate::error::{KinesisError, sdk_err};
 use crate::lease::{LeaseKey, LeaseStore};
 use crate::renewal::{Halt, LeaseKeeper};
-use crate::subscriber::ShardSeek;
+use crate::subscriber::{Answer, ShardSeek};
 
 /// A seek the service granted, for the reader to take up.
 pub(crate) struct Moved {
@@ -28,7 +28,7 @@ pub(crate) struct Moved {
     /// What the lease row held when the reading moved.
     pub(crate) passed_over: PassedOver,
     /// Answered by the reader once it reads from the position.
-    pub(crate) done: oneshot::Sender<Result<(), KinesisError>>,
+    pub(crate) done: Answer,
 }
 
 /// What a look past a sought tip found.
@@ -161,7 +161,7 @@ impl<'a> Seeks<'a> {
 
     /// Answers `seek` with an error that names the shard; the reading is as it was.
     pub(crate) fn refuse(&self, seek: ShardSeek, source: impl Into<Box<dyn Error + Send + Sync>>) {
-        let _ = seek.done.send(Err(KinesisError::Read {
+        seek.done.send(Err(KinesisError::Read {
             stream: self.lease.stream().to_owned(),
             shard: self.lease.shard().to_owned(),
             source: source.into(),

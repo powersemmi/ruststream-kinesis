@@ -96,8 +96,8 @@ pub(crate) const KPL_MAGIC: [u8; 4] = [0xF3, 0x89, 0x9A, 0xC2];
 pub enum KinesisPosition {
     /// The trim horizon: everything the stream still retains.
     ///
-    /// Stream-wide - it applies to every shard the subscription reads when it lands, and to a
-    /// shard whose reader starts later without a checkpoint.
+    /// Stream-wide - it applies to every shard this instance holds when it lands, and to a shard
+    /// taken later that has no place of its own in the lease table.
     Horizon,
     /// The tip: only records published after the reposition.
     ///

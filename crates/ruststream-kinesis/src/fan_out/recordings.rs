@@ -83,6 +83,17 @@ pub(crate) enum Frame {
 /// A `SubscribeToShard` response streaming `frames` after the initial response, then ending
 /// as the service ends a subscription.
 pub(crate) fn subscription(frames: &[Frame]) -> ReplayEvent {
+    ReplayEvent::new(
+        http::Request::builder()
+            .uri("https://kinesis.us-east-1.amazonaws.com/")
+            .body(SdkBody::empty())
+            .expect("a request builds"),
+        subscribed(frames),
+    )
+}
+
+/// As [`subscription`], for a client that is answered by a function.
+pub(crate) fn subscribed(frames: &[Frame]) -> http::Response<SdkBody> {
     let mut body = frame(
         &[
             (":message-type", "event"),
@@ -106,17 +117,11 @@ pub(crate) fn subscription(frames: &[Frame]) -> ReplayEvent {
             ),
         });
     }
-    ReplayEvent::new(
-        http::Request::builder()
-            .uri("https://kinesis.us-east-1.amazonaws.com/")
-            .body(SdkBody::empty())
-            .expect("a request builds"),
-        http::Response::builder()
-            .status(200)
-            .header("content-type", "application/vnd.amazon.eventstream")
-            .body(SdkBody::from(body))
-            .expect("a response builds"),
-    )
+    http::Response::builder()
+        .status(200)
+        .header("content-type", "application/vnd.amazon.eventstream")
+        .body(SdkBody::from(body))
+        .expect("a response builds")
 }
 
 fn event_json(records: &[(&str, &str)], continuation: Option<&str>) -> String {

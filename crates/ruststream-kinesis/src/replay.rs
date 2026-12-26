@@ -54,8 +54,9 @@ mod tests {
     use aws_smithy_http_client::test_util::infallible_client_fn;
     use aws_smithy_types::base64;
     use aws_smithy_types::body::SdkBody;
+    use aws_smithy_types::retry::RetryConfig;
     use futures::future::BoxFuture;
-    use futures::{FutureExt, StreamExt, poll};
+    use futures::{FutureExt, Stream, StreamExt, poll};
     use ruststream::{IncomingMessage, Seekable, Seeker, Settle, Subscriber};
     use serde_json::{Value, json};
     use tokio::runtime::Handle;
@@ -67,10 +68,12 @@ mod tests {
     use crate::clients::{Overrides, RuntimeClients};
     use crate::envelope::NoOp;
     use crate::error::KinesisError;
+    use crate::fan_out::reader::FanOutReader;
+    use crate::fan_out::recordings::{Frame, subscribed};
     use crate::lease::{LeaseError, LeaseKey, LeaseState, LeaseStore, MemoryLeaseStore, SHARD_END};
     use crate::message::KinesisPosition;
     use crate::stream::KinesisStream;
-    use crate::subscriber::{KinesisSeeker, KinesisSubscriber};
+    use crate::subscriber::{KinesisSeeker, KinesisSubscriber, ShardReader};
 
     /// One shard of a recorded stream: its id, its parents, whether it is closed, and its
     /// records' data.
@@ -2033,5 +2036,566 @@ mod tests {
             delivery.ack().await.expect("the checkpoint is written");
         }
         assert_eq!(seen, ["c1", "c2"]);
+    }
+
+    /// The child `c` of a parent read elsewhere waits for its turn and takes the `granted` seeks.
+    /// It loses its lease, the `gap` seeks are made before its next reader, and the parent ends.
+    /// What the child's next reader delivers over a row with `checkpoint`.
+    async fn sought_and_lost(
+        checkpoint: Option<&str>,
+        granted: &[KinesisPosition],
+        gap: &[KinesisPosition],
+    ) -> Vec<String> {
+        let row = Arc::new(MemoryLeaseStore::default());
+        handed_out(&row).await;
+        left(&row, "p", None).await;
+        if let Some(checkpoint) = checkpoint {
+            left(&row, "c", Some(checkpoint)).await;
+        }
+        let store = Arc::new(Refusing::over(Arc::clone(&row)));
+        let mut subscriber = opened(&store, parent_and_child(|_, _| None)).await;
+        let seeker = subscriber.seeker();
+        // A position in history has the child taken before the first record is read.
+        let horizon = seeker.seek(KinesisPosition::horizon()).await;
+        horizon.expect("the horizon is granted");
+        let mut stream = std::pin::pin!(subscriber.stream());
+        // The child is taken once the stream is polled, and waits.
+        let early = timeout(Duration::from_secs(1), stream.next()).await;
+        assert!(early.is_err(), "the parent is read elsewhere");
+
+        for to in granted {
+            seeker.seek(to.clone()).await.expect("granted");
+        }
+        store.renewal.store(true, Ordering::Relaxed);
+        sleep(Duration::from_secs(5)).await;
+        assert!(!store.renewal.load(Ordering::Relaxed), "the lease is lost");
+        for to in gap {
+            seeker.seek(to.clone()).await.expect("granted");
+        }
+        left(&row, "p", Some(SHARD_END)).await;
+
+        let mut seen = Vec::new();
+        while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
+            let delivery = delivery.expect("a delivery");
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            delivery.ack().await.expect("the checkpoint is written");
+        }
+        seen
+    }
+
+    /// A record, then the whole stream: the later seek wins, whether the reader that took the
+    /// first one is still there to take the second or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_seek_wins_over_the_record_sought_before_it() {
+        let record = KinesisPosition::sequence("c", "2");
+        let horizon = KinesisPosition::horizon();
+        let taken = sought_and_lost(Some("1"), &[record.clone(), horizon.clone()], &[]).await;
+        assert_eq!(taken, ["c1", "c2"]);
+        let in_the_gap = sought_and_lost(Some("1"), &[record], &[horizon]).await;
+        assert_eq!(in_the_gap, ["c1", "c2"]);
+    }
+
+    /// The same for a seek to the tip, after which the next reader goes on from the checkpoint.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_to_the_tip_wins_over_the_record_sought_before_it() {
+        let record = KinesisPosition::sequence("c", "1");
+        let in_the_gap = sought_and_lost(Some("1"), &[record], &[KinesisPosition::latest()]).await;
+        assert_eq!(in_the_gap, ["c2"]);
+    }
+
+    /// The whole stream, then a record: the record wins.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_seek_wins_over_the_stream_seek_before_it() {
+        for stream in [KinesisPosition::horizon(), KinesisPosition::latest()] {
+            let record = KinesisPosition::sequence("c", "2");
+            let seen = sought_and_lost(None, &[stream, record], &[]).await;
+            assert_eq!(seen, ["c2"]);
+        }
+    }
+
+    /// The two ways a shard is read.
+    #[derive(Debug, Clone, Copy)]
+    enum Form {
+        Polling,
+        FanOut,
+    }
+
+    /// What the recorded shard `s` was asked for, and whether it answers reads at all.
+    #[derive(Default)]
+    struct Shard4 {
+        out: AtomicBool,
+        /// Reads answer with no record.
+        quiet: AtomicBool,
+        /// The starting position of every iterator and subscription asked for.
+        starts: Mutex<Vec<String>>,
+    }
+
+    impl Shard4 {
+        /// The answers of [`four_records`], over either form of reading.
+        fn answer(&self, request: &http::Request<SdkBody>) -> http::Response<SdkBody> {
+            const RECORDS: &[(&str, &str)] = &[("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")];
+            let target = request.headers()["x-amz-target"]
+                .to_str()
+                .expect("a target is text");
+            let down = self.out.load(Ordering::Relaxed);
+            let asked = || {
+                let body = request.body().bytes().expect("a JSON request");
+                serde_json::from_slice::<Value>(body).expect("a request is JSON")
+            };
+            let note = |kind: &Value, sequence: &Value| {
+                let kind = kind.as_str().expect("a position has a type");
+                let start = sequence
+                    .as_str()
+                    .map_or_else(|| kind.to_owned(), |at| format!("{kind} {at}"));
+                self.starts.lock().expect("the log").push(start);
+            };
+            if target.ends_with("GetShardIterator") {
+                let body = asked();
+                note(&body["ShardIteratorType"], &body["StartingSequenceNumber"]);
+            }
+            let quiet = self.quiet.load(Ordering::Relaxed);
+            if quiet && !down && target.ends_with("GetRecords") {
+                return json_response(200, &json!({ "Records": [], "NextShardIterator": "0" }));
+            }
+            if !target.ends_with("SubscribeToShard") {
+                return four_records(request, |_| down.then_some("InvalidArgumentException"));
+            }
+            let body = asked();
+            let position = &body["StartingPosition"];
+            note(&position["Type"], &position["SequenceNumber"]);
+            if down {
+                return json_response(400, &json!({ "__type": "InvalidArgumentException" }));
+            }
+            let sequence = || {
+                let sequence = position["SequenceNumber"].as_str().expect("a sequence");
+                sequence.parse::<usize>().expect("a number")
+            };
+            let read = match position["Type"].as_str() {
+                Some("AT_SEQUENCE_NUMBER") => sequence() - 1,
+                Some("AFTER_SEQUENCE_NUMBER") => sequence(),
+                _ => 0,
+            };
+            let records = if quiet { &[] } else { &RECORDS[read..] };
+            subscribed(&[Frame::Event(records, Some("4"))])
+        }
+
+        fn starts(&self) -> Vec<String> {
+            self.starts.lock().expect("the log").clone()
+        }
+    }
+
+    async fn opened_as<Store: LeaseStore + 'static>(
+        form: Form,
+        store: &Arc<Store>,
+        shard: &Arc<Shard4>,
+    ) -> KinesisSubscriber<NoOp> {
+        let shard = Arc::clone(shard);
+        let config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "test", "test", None, None, "test",
+            )))
+            .retry_config(RetryConfig::disabled())
+            .http_client(infallible_client_fn(move |request| shard.answer(&request)))
+            .build();
+        let runtime = Handle::current();
+        let core = Arc::new(Core {
+            client: RuntimeClients::homed(config, Overrides::default(), &runtime),
+            store: Arc::clone(store) as Arc<dyn LeaseStore>,
+            owner: "instance-a".to_owned(),
+            closed: false.into(),
+            runtime,
+        });
+        let claim = Arc::new(ReadStreams::default())
+            .claim("orders")
+            .expect("the stream is free");
+        let reader = match form {
+            Form::Polling => ShardReader::Poll,
+            Form::FanOut => ShardReader::FanOut(FanOutReader::new(
+                core.client.home().clone(),
+                "arn:aws:kinesis:us-east-1:000000000000:stream/orders/consumer/billing:1".into(),
+            )),
+        };
+        KinesisSubscriber::open_with(&core, KinesisStream::new("orders"), claim, NoOp, reader).await
+    }
+
+    /// What `stream` delivers until it has been quiet for `quiet`, acknowledged if `ack`.
+    async fn drained<Delivery: IncomingMessage + Settle>(
+        stream: &mut (impl Stream<Item = Result<Delivery, KinesisError>> + Unpin),
+        quiet: Duration,
+        ack: bool,
+    ) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Ok(Some(delivery)) = timeout(quiet, stream.next()).await {
+            let Ok(delivery) = delivery else { continue };
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            if ack {
+                delivery.ack().await.expect("the checkpoint is written");
+            }
+        }
+        seen
+    }
+
+    /// Waits for the reader of `s` to let its lease go, and takes it as `owner`.
+    async fn taken(store: &MemoryLeaseStore, owner: &str) {
+        let key = LeaseKey::new("orders", "s");
+        let taking = async {
+            while !store
+                .acquire(&key, owner, Duration::from_mins(1))
+                .await
+                .expect("the store answers")
+            {
+                sleep(Duration::from_millis(100)).await;
+            }
+        };
+        timeout(Duration::from_secs(60), taking)
+            .await
+            .expect("the reader lets go");
+    }
+
+    async fn let_go(store: &MemoryLeaseStore, owner: &str) {
+        let key = LeaseKey::new("orders", "s");
+        store.release(&key, owner).await.expect("released");
+    }
+
+    /// How a reading of `s` ends before the seek: its row and its records.
+    #[derive(Debug, Clone, Copy)]
+    enum Before {
+        /// The row holds the checkpoint this reading wrote.
+        Written,
+        /// The row still holds an earlier run's checkpoint.
+        Earlier,
+        /// The row has no checkpoint, only the first record read.
+        Unwritten,
+    }
+
+    /// A stream-wide seek between a reader that gave up and the next one reaches that next one.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_between_two_readers_of_a_shard_reaches_the_next_one() {
+        for form in [Form::Polling, Form::FanOut] {
+            for before in [Before::Written, Before::Earlier, Before::Unwritten] {
+                let store = match before {
+                    Before::Unwritten => Arc::default(),
+                    _ => run_before().await,
+                };
+                let shard = Arc::new(Shard4::default());
+                let subscriber = opened_as(form, &store, &shard).await;
+                let seeker = subscriber.seeker();
+                let mut subscriber = subscriber;
+                let mut stream = pin!(subscriber.stream());
+                let ack = matches!(before, Before::Written);
+                let read = drained(&mut stream, Duration::from_secs(2), ack).await;
+                assert!(!read.is_empty(), "{form:?} {before:?}");
+
+                shard.out.store(true, Ordering::Relaxed);
+                taken(&store, "probe").await;
+                let_go(&store, "probe").await;
+                let refused = seeker.seek(KinesisPosition::sequence("s", "1")).await;
+                assert!(refused.is_err(), "{form:?} {before:?}: no reader to move");
+                seeker
+                    .seek(KinesisPosition::horizon())
+                    .await
+                    .expect("granted");
+                shard.out.store(false, Ordering::Relaxed);
+
+                let seen = drained(&mut stream, Duration::from_secs(45), true).await;
+                assert_eq!(seen, ["1", "2", "3", "4"], "{form:?} {before:?}");
+                assert!(
+                    shard.starts().iter().any(|start| start == "TRIM_HORIZON"),
+                    "{form:?} {before:?}: {:?}",
+                    shard.starts()
+                );
+            }
+        }
+    }
+
+    /// The same for a reader that lost its lease to nobody.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_after_a_lease_was_lost_reaches_the_next_reader() {
+        for form in [Form::Polling, Form::FanOut] {
+            let row = run_before().await;
+            let store = Arc::new(Refusing {
+                refused: AtomicBool::new(true),
+                ..Refusing::over(Arc::clone(&row))
+            });
+            let shard = Arc::new(Shard4::default());
+            let mut subscriber = opened_as(form, &store, &shard).await;
+            let seeker = subscriber.seeker();
+            let mut stream = pin!(subscriber.stream());
+            assert_eq!(
+                drained(&mut stream, Duration::from_secs(2), true).await,
+                ["4"]
+            );
+
+            store.renewal.store(true, Ordering::Relaxed);
+            // Past the renewal, short of the next listing.
+            sleep(Duration::from_secs(4)).await;
+            assert!(!store.renewal.load(Ordering::Relaxed), "{form:?}: renewed");
+            seeker
+                .seek(KinesisPosition::horizon())
+                .await
+                .expect("granted");
+
+            let seen = drained(&mut stream, Duration::from_secs(45), true).await;
+            assert_eq!(seen, ["1", "2", "3", "4"], "{form:?}");
+        }
+    }
+
+    /// After a seek to the tip in the gap the next reader goes on from the checkpoint: the tip has
+    /// moved on by then.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_to_the_tip_between_two_readers_goes_on_from_the_checkpoint() {
+        for form in [Form::Polling, Form::FanOut] {
+            let store = run_before().await;
+            let shard = Arc::new(Shard4::default());
+            let mut subscriber = opened_as(form, &store, &shard).await;
+            let seeker = subscriber.seeker();
+            let mut stream = pin!(subscriber.stream());
+            assert_eq!(
+                drained(&mut stream, Duration::from_secs(2), true).await,
+                ["4"]
+            );
+
+            shard.out.store(true, Ordering::Relaxed);
+            taken(&store, "probe").await;
+            let_go(&store, "probe").await;
+            seeker
+                .seek(KinesisPosition::latest())
+                .await
+                .expect("granted");
+            shard.out.store(false, Ordering::Relaxed);
+            shard.starts.lock().expect("the log").clear();
+
+            let seen = drained(&mut stream, Duration::from_secs(45), true).await;
+            assert!(seen.is_empty(), "{form:?}: {seen:?}");
+            let starts = shard.starts();
+            assert_eq!(
+                starts.first().map(String::as_str),
+                Some("AFTER_SEQUENCE_NUMBER 4")
+            );
+        }
+    }
+
+    /// The tip seek wins over a position sought before it that nothing was settled from: the next
+    /// reader goes on from the checkpoint.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_to_the_tip_wins_over_an_unsettled_stream_seek_before_it() {
+        for form in [Form::Polling, Form::FanOut] {
+            let store = run_before().await;
+            let shard = Arc::new(Shard4::default());
+            let mut subscriber = opened_as(form, &store, &shard).await;
+            let seeker = subscriber.seeker();
+            let mut stream = pin!(subscriber.stream());
+            assert_eq!(
+                drained(&mut stream, Duration::from_secs(2), false).await,
+                ["4"]
+            );
+            seeker
+                .seek(KinesisPosition::horizon())
+                .await
+                .expect("granted");
+            assert_eq!(
+                drained(&mut stream, Duration::from_secs(2), false).await,
+                ["1", "2", "3", "4"]
+            );
+
+            shard.out.store(true, Ordering::Relaxed);
+            taken(&store, "probe").await;
+            let_go(&store, "probe").await;
+            seeker
+                .seek(KinesisPosition::latest())
+                .await
+                .expect("granted");
+            shard.out.store(false, Ordering::Relaxed);
+
+            let seen = drained(&mut stream, Duration::from_secs(45), true).await;
+            assert_eq!(seen, ["4"], "{form:?}");
+        }
+    }
+
+    /// With neither a checkpoint nor a first record in the row, a seek to the tip leaves the next
+    /// reader where the last reading was: the tip has moved on by its start.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_to_the_tip_over_an_empty_row_skips_nothing() {
+        for form in [Form::Polling, Form::FanOut] {
+            let store = Arc::new(MemoryLeaseStore::default());
+            let shard = Arc::new(Shard4::default());
+            shard.quiet.store(true, Ordering::Relaxed);
+            let mut subscriber = opened_as(form, &store, &shard).await;
+            let seeker = subscriber.seeker();
+            let mut stream = pin!(subscriber.stream());
+            let early = drained(&mut stream, Duration::from_secs(2), true).await;
+            assert!(early.is_empty(), "{form:?}: {early:?}");
+            seeker
+                .seek(KinesisPosition::horizon())
+                .await
+                .expect("granted");
+
+            shard.out.store(true, Ordering::Relaxed);
+            taken(&store, "probe").await;
+            let_go(&store, "probe").await;
+            seeker
+                .seek(KinesisPosition::latest())
+                .await
+                .expect("granted");
+            shard.starts.lock().expect("the log").clear();
+            // Records arrive before the next reader starts.
+            shard.quiet.store(false, Ordering::Relaxed);
+            shard.out.store(false, Ordering::Relaxed);
+
+            let seen = drained(&mut stream, Duration::from_secs(45), true).await;
+            let starts = shard.starts();
+            assert_eq!(
+                starts.first().map(String::as_str),
+                Some("TRIM_HORIZON"),
+                "{form:?}: {starts:?}"
+            );
+            assert_eq!(seen, ["1", "2", "3", "4"], "{form:?}");
+        }
+    }
+
+    /// What this instance reads of `s` once `instance-b` took it, a seek to the horizon was
+    /// made and `instance-b` let it go. The coordinator has seen the other holder by the seek if
+    /// `seen_first`, and only after it otherwise. `instance-b` checkpoints `read_on` once it was
+    /// seen.
+    async fn taken_over_and_sought(
+        form: Form,
+        seen_first: bool,
+        read_on: Option<&str>,
+    ) -> Vec<String> {
+        let store = run_before().await;
+        let shard = Arc::new(Shard4::default());
+        let mut subscriber = opened_as(form, &store, &shard).await;
+        let seeker = subscriber.seeker();
+        let mut stream = pin!(subscriber.stream());
+        // Left unacknowledged: the row keeps the checkpoint of the run before.
+        assert_eq!(
+            drained(&mut stream, Duration::from_secs(2), false).await,
+            ["4"]
+        );
+
+        shard.out.store(true, Ordering::Relaxed);
+        taken(&store, "instance-b").await;
+        shard.out.store(false, Ordering::Relaxed);
+        if seen_first {
+            sleep(Duration::from_secs(10)).await;
+        }
+        seeker
+            .seek(KinesisPosition::horizon())
+            .await
+            .expect("granted");
+        if !seen_first {
+            sleep(Duration::from_secs(10)).await;
+        }
+        if let Some(sequence) = read_on {
+            let key = LeaseKey::new("orders", "s");
+            let written = store.checkpoint(&key, "instance-b", sequence).await;
+            assert!(written.expect("the store answers"));
+        }
+        let_go(&store, "instance-b").await;
+
+        drained(&mut stream, Duration::from_secs(45), true).await
+    }
+
+    /// A shard seen at another instance by the seek is that instance's: taken back later, it
+    /// opens at its checkpoint.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_does_not_follow_a_shard_another_instance_takes() {
+        for form in [Form::Polling, Form::FanOut] {
+            let seen = taken_over_and_sought(form, true, None).await;
+            assert_eq!(seen, ["4"], "{form:?}");
+        }
+    }
+
+    /// A shard that was still this instance's at the seek gets the position, unless the instance
+    /// that took it has read on.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_reaches_a_shard_another_instance_took_and_did_not_read() {
+        for form in [Form::Polling, Form::FanOut] {
+            let seen = taken_over_and_sought(form, false, None).await;
+            assert_eq!(seen, ["1", "2", "3", "4"], "{form:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_gives_way_to_another_instance_that_read_on() {
+        for form in [Form::Polling, Form::FanOut] {
+            let seen = taken_over_and_sought(form, false, Some("4")).await;
+            assert!(seen.is_empty(), "{form:?}: {seen:?}");
+        }
+    }
+
+    /// What a reader had queued or handed out before it gave up is stale as soon as the seek made
+    /// in the gap returns, not only once the next reader opens, and a seek to the tip is no
+    /// exception.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_between_two_readers_voids_what_the_first_one_read() {
+        for (form, to) in [
+            (Form::Polling, KinesisPosition::horizon()),
+            (Form::FanOut, KinesisPosition::horizon()),
+            (Form::Polling, KinesisPosition::latest()),
+            (Form::FanOut, KinesisPosition::latest()),
+        ] {
+            let store = Arc::new(MemoryLeaseStore::default());
+            let shard = Arc::new(Shard4::default());
+            let mut subscriber = opened_as(form, &store, &shard).await;
+            let seeker = subscriber.seeker();
+            let mut stream = pin!(subscriber.stream());
+            let held = stream.next().await.expect("open").expect("a delivery");
+            assert_eq!(held.payload(), b"1", "{form:?} {to:?}");
+            // The reader queues the rest.
+            sleep(Duration::from_secs(2)).await;
+
+            shard.out.store(true, Ordering::Relaxed);
+            taken(&store, "probe").await;
+            let_go(&store, "probe").await;
+            seeker.seek(to.clone()).await.expect("granted");
+            held.ack().await.expect("a stale record settles");
+            let row = store.read(&LeaseKey::new("orders", "s")).await;
+            assert_eq!(row.expect("a row").checkpoint, None, "{form:?} {to:?}");
+            shard.out.store(false, Ordering::Relaxed);
+
+            // After a seek to the tip the next reader goes on from the first record read.
+            let seen = drained(&mut stream, Duration::from_secs(45), true).await;
+            assert_eq!(seen, ["1", "2", "3", "4"], "{form:?} {to:?}");
+        }
+    }
+
+    /// The caller of a seek looks at its answer only after the reader stopped without giving one
+    /// and the next reader has started. The seek still moves the shard, and it costs the next
+    /// reader's records nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_answered_after_the_next_reader_started_moves_that_reader() {
+        for form in [Form::Polling, Form::FanOut] {
+            for to in [KinesisPosition::horizon(), KinesisPosition::latest()] {
+                let store = Arc::new(Refusing {
+                    refused: AtomicBool::new(false),
+                    ..Refusing::over(run_before().await)
+                });
+                let shard = Arc::new(Shard4::default());
+                let mut subscriber = opened_as(form, &store, &shard).await;
+                let seeker = subscriber.seeker();
+                let last = KinesisPosition::sequence("s", "4");
+                seeker.seek(last).await.expect("granted");
+                // The reader has read the last record and waits for the store.
+                sleep(Duration::from_millis(500)).await;
+                let mut pending = pin!(seeker.seek(to.clone()));
+                assert!(poll!(&mut pending).is_pending(), "{form:?} {to:?}");
+                // The reader stops, and the next one queues the last record.
+                sleep(Duration::from_secs(20)).await;
+
+                pending.await.expect("granted");
+
+                let mut stream = pin!(subscriber.stream());
+                let seen = drained(&mut stream, Duration::from_secs(45), true).await;
+                let expected: &[&str] = match to {
+                    KinesisPosition::Horizon => &["1", "2", "3", "4"],
+                    // Not skipped: the tip has moved on since the seek.
+                    _ => &["4"],
+                };
+                assert_eq!(seen, expected, "{form:?} {to:?}");
+            }
+        }
     }
 }

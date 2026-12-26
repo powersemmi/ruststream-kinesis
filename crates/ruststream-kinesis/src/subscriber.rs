@@ -66,7 +66,55 @@ const BATCH_FILL_WINDOW: Duration = Duration::from_millis(50);
 /// A repositioning request delivered to one shard's reader.
 pub(crate) struct ShardSeek {
     pub(crate) start: ShardStart,
-    pub(crate) done: oneshot::Sender<Result<(), KinesisError>>,
+    pub(crate) done: Answer,
+}
+
+/// The answer a seek waits for.
+///
+/// A reader that stops without giving it drops it, and a position of the whole stream is then left
+/// to the shard's next reader. That is done here and not by the caller, who may look at the answer
+/// only after the next reader has started.
+pub(crate) struct Answer {
+    /// Taken by the answer.
+    caller: Option<oneshot::Sender<Result<(), KinesisError>>>,
+    left: Option<Left>,
+}
+
+/// A position of the whole stream on its way to one shard.
+struct Left {
+    bus: SeekBus,
+    shard: String,
+    start: StreamStart,
+}
+
+impl Answer {
+    /// Answers the caller, who may be gone.
+    pub(crate) fn send(mut self, answer: Result<(), KinesisError>) {
+        if let Some(caller) = self.caller.take() {
+            let _ = caller.send(answer);
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        // Left before the caller sees the channel closed: the fields drop after this.
+        if self.caller.is_some()
+            && let Some(Left { bus, shard, start }) = &self.left
+        {
+            bus.leave(shard, *start);
+        }
+    }
+}
+
+/// An answer to a seek of one shard, which nobody takes up once its reader stops.
+impl From<oneshot::Sender<Result<(), KinesisError>>> for Answer {
+    fn from(caller: oneshot::Sender<Result<(), KinesisError>>) -> Self {
+        Self {
+            caller: Some(caller),
+            left: None,
+        }
+    }
 }
 
 /// One shard's live seek surface: its reader's command channel.
@@ -82,7 +130,7 @@ pub(crate) struct SeekState {
     /// seek to move.
     dropped: AtomicBool,
     /// The readers that can be repositioned right now, by shard id.
-    shards: Mutex<HashMap<String, ShardHandle>>,
+    shards: Mutex<Shards>,
     /// The delivery generation of every shard read here. The shard's readers share it one after
     /// another, so a seek also makes stale what a reader that gave up had queued or handed out.
     gates: Mutex<HashMap<String, Arc<AtomicU64>>>,
@@ -107,11 +155,16 @@ pub(crate) struct SeekState {
     /// The shards the start position has yet to reach, as their reader stopped before it did, each
     /// with its lease row as first seen under another instance since.
     unopened: Mutex<HashMap<String, Option<LeaseState>>>,
+    /// The shards sought to the tip between two readers.
+    tipped: Mutex<HashSet<String>>,
     /// Told of every shard read to its end, which is what a waiting child waits for.
     ends: watch::Sender<()>,
 }
 
 pub(crate) type SeekBus = Arc<SeekState>;
+
+/// The shards this instance has had a reader on, with the live reader's seek surface.
+type Shards = HashMap<String, Option<ShardHandle>>;
 
 impl SeekState {
     pub(crate) fn new(core: Arc<Core>) -> Self {
@@ -127,6 +180,7 @@ impl SeekState {
             trimmed: Mutex::default(),
             closed_at_open: OnceLock::new(),
             unopened: Mutex::default(),
+            tipped: Mutex::default(),
             ends: watch::Sender::new(()),
         }
     }
@@ -140,10 +194,19 @@ impl SeekState {
     }
 
     fn register(&self, shard: String, handle: ShardHandle) {
-        self.lock_shards().insert(shard, handle);
+        self.lock_shards().insert(shard, Some(handle));
     }
 
+    /// The reader of `shard` stopped. The shard stays this instance's until another one is seen
+    /// holding it.
     pub(crate) fn deregister(&self, shard: &str) {
+        if let Some(handle) = self.lock_shards().get_mut(shard) {
+            *handle = None;
+        }
+    }
+
+    /// Another instance holds `shard`: no seek made here is its next reader's.
+    fn forget(&self, shard: &str) {
         self.lock_shards().remove(shard);
     }
 
@@ -154,14 +217,7 @@ impl SeekState {
     }
 
     fn handle(&self, shard: &str) -> Option<ShardHandle> {
-        self.lock_shards().get(shard).cloned()
-    }
-
-    fn live(&self) -> Vec<(String, ShardHandle)> {
-        self.lock_shards()
-            .iter()
-            .map(|(shard, handle)| (shard.clone(), handle.clone()))
-            .collect()
+        self.lock_shards().get(shard).cloned().flatten()
     }
 
     fn install(&self, start: StreamStart) {
@@ -252,6 +308,19 @@ impl SeekState {
         Self::lock(&self.trimmed).contains(shard)
     }
 
+    /// Leaves a sought position to the next reader of `shard`, if the shard is not finished. That
+    /// one goes on from the checkpoint after a seek to the tip: the tip has moved on by then, and
+    /// opening there would skip records.
+    fn leave(&self, shard: &str, start: StreamStart) {
+        if start == StreamStart::Latest {
+            Self::lock(&self.tipped).insert(shard.to_owned());
+        } else {
+            self.owe(shard);
+        }
+        // What the stopped reader queued or handed out is stale once the seek returns.
+        self.gate(shard).fetch_add(1, Ordering::Release);
+    }
+
     /// Leaves `shard` to open at the start position, by its next reader.
     pub(crate) fn owe(&self, shard: &str) {
         self.lock_unopened().insert(shard.to_owned(), None);
@@ -272,8 +341,15 @@ impl SeekState {
             .is_some_and(|seen| seen.is_none_or(|seen| seen == *row))
     }
 
+    /// Whether a seek to the tip was made while `shard` was between two readers.
+    fn take_tipped(&self, shard: &str) -> bool {
+        Self::lock(&self.tipped).remove(shard)
+    }
+
     /// `shard` was read to its end.
     pub(crate) fn shard_ended(&self, shard: &str) {
+        // No next reader is to come, so a later seek has nothing to leave it.
+        self.lock_shards().remove(shard);
         Self::lock(&self.replaying).remove(shard);
         self.ends.send_replace(());
     }
@@ -290,7 +366,7 @@ impl SeekState {
         self.unopened.lock().expect("seek state mutex poisoned")
     }
 
-    fn lock_shards(&self) -> MutexGuard<'_, HashMap<String, ShardHandle>> {
+    fn lock_shards(&self) -> MutexGuard<'_, Shards> {
         self.shards.lock().expect("seek state mutex poisoned")
     }
 }
@@ -342,8 +418,10 @@ impl Stamped {
 /// shard's checkpoint, or without one from where its reading began. After a seek or a start
 /// position the checkpoint counts once this reading has written it or another instance has moved
 /// it; until then the reader goes back to where it was put, and one whose iterator expired to its
-/// first unsettled record. A failure costs a redelivery, never a skipped record. A reading at the tip that had
-/// read nothing has no place of its own and goes on from the shard's checkpoint.
+/// first unsettled record. A failure costs a redelivery, never a skipped record, with one exception:
+/// a reading at the tip that had read nothing has no place of its own. It goes on from the shard's
+/// checkpoint or the first record of an earlier reading, and with neither may open at the tip again,
+/// past what was published meanwhile.
 ///
 /// Dropping the subscriber stops the coordinator and every reader; unsettled records
 /// redeliver from the last checkpoint when the leases are next taken.
@@ -573,9 +651,15 @@ fn read_limit(size: NonZeroUsize) -> i32 {
 /// [`Seekable::seeker`](ruststream::Seekable::seeker).
 ///
 /// A stream-wide position ([`KinesisPosition::Horizon`], [`Latest`](KinesisPosition::Latest),
-/// [`Timestamp`](KinesisPosition::Timestamp)) moves every shard this instance reads when the seek
-/// lands. It is remembered for shards whose readers start later: such a shard resumes from its
-/// checkpoint, and opens at the position only when it has none. A captured
+/// [`Timestamp`](KinesisPosition::Timestamp)) moves the shards this instance holds when the seek
+/// lands, including a shard whose reader is restarting. Such a reader takes up the horizon or a
+/// timestamp, and after a seek to the tip goes on from the checkpoint, or without one from its last
+/// reading's place, which may deliver records again and skips none. Only a shard with no checkpoint
+/// whose readings at the tip have read nothing has no such place: it may open at the tip again, past
+/// what was published meanwhile. A shard another instance has
+/// taken over and read on is not moved. A shard another instance held at the seek opens, once
+/// taken here, at its checkpoint, or else at the first record its last reading read, and at the
+/// position only when it has neither. A captured
 /// [`Sequence`](KinesisPosition::Sequence) position moves the one shard it names. Either way
 /// the affected shards drop their watermark bookkeeping: once the seek has returned,
 /// acknowledgements of records delivered before it no longer checkpoint, and what was read before
@@ -683,7 +767,10 @@ impl ShardSeeker {
         };
         let (done, wait) = oneshot::channel();
         handle
-            .send(ShardSeek { start, done })
+            .send(ShardSeek {
+                start,
+                done: done.into(),
+            })
             .map_err(|_| KinesisError::Read {
                 stream: String::new(),
                 shard: shard.clone(),
@@ -696,41 +783,46 @@ impl ShardSeeker {
         })?
     }
 
-    /// Repositions every shard, present and future.
+    /// Repositions the shards this instance holds; a shard taken later with no place of its own
+    /// in the lease table opens here too.
     async fn seek_stream(&self, start: StreamStart) -> Result<(), KinesisError> {
         // Installed before the broadcast, so a reader the coordinator starts while the seek is
         // under way, on a shard with no checkpoint, opens at the position instead of at the tip.
         self.bus.install(start);
-        let handles = self.bus.live();
-        let mut pending = Vec::with_capacity(handles.len());
-        // A reader that stops without an answer leaves the position to the shard's next reader, if
-        // the shard is not finished. That one goes on from the checkpoint after a seek to the tip:
-        // the tip has moved on by then, and opening there would skip records.
-        let unanswered = |shard: &str| {
-            if start != StreamStart::Latest {
-                self.bus.owe(shard);
+        // A block, so the guard is gone before the answers are awaited.
+        let waits = {
+            let mut waits = Vec::new();
+            // Held over the whole broadcast: a shard between two readers is left the position before
+            // its next reader can register and ask for it.
+            let shards = self.bus.lock_shards();
+            for (shard, handle) in shards.iter() {
+                let (done, wait) = oneshot::channel();
+                let seek = ShardSeek {
+                    start: ShardStart::Stream(start),
+                    done: Answer {
+                        caller: Some(done),
+                        left: Some(Left {
+                            bus: Arc::clone(&self.bus),
+                            shard: shard.clone(),
+                            start,
+                        }),
+                    },
+                };
+                // With no reader to take it, the seek is dropped here, which leaves the position.
+                if let Some(handle) = handle {
+                    let _ = handle.send(seek);
+                }
+                waits.push(wait);
             }
+            drop(shards);
+            waits
         };
-        for (shard, handle) in handles {
-            let (done, wait) = oneshot::channel();
-            let seek = ShardSeek {
-                start: ShardStart::Stream(start),
-                done,
-            };
-            if handle.send(seek).is_ok() {
-                pending.push((shard, wait));
-            } else {
-                unanswered(&shard);
-            }
-        }
-        // Awaited together: a shard whose reader stopped is left its position at once, since its
-        // next reader may start before a slower shard has answered.
-        let answers = join_all(pending.into_iter().map(async |(shard, wait)| {
-            wait.await.unwrap_or_else(|_| {
-                unanswered(&shard);
-                Ok(())
-            })
-        }))
+        // An unanswered seek has left its position to the shard's next reader.
+        let answers = join_all(
+            waits
+                .into_iter()
+                .map(async |wait| wait.await.unwrap_or(Ok(()))),
+        )
         .await;
         answers.into_iter().collect()
     }
@@ -963,20 +1055,20 @@ async fn coordinate(subscription: Arc<Subscription>, reading: oneshot::Sender<()
                                     bus.owe(&id);
                                 }
                             }
-                            let rewind = rewinds.remove(&id);
-                            let from = opening_position(bus, &id, &row, finished, rewind.as_ref());
-                            let opening = Opening {
+                            let mut rewind = rewinds.remove(&id);
+                            let reader = start_reader(&subscription, key, |bus| Opening {
                                 lineage,
+                                from: opening_position(bus, &id, &row, finished, &mut rewind),
                                 rewind,
-                                from,
                                 hold: (waits && !bus.released())
                                     .then(|| Hold::new(parents, finished, finished)),
                                 started,
-                            };
-                            readers.insert(id, start_reader(&subscription, key, opening));
+                            });
+                            readers.insert(id, reader);
                         }
                         // Another instance owns it.
                         Ok(false) => {
+                            bus.forget(&id);
                             bus.held_elsewhere(&id, row);
                             if first {
                                 opened.elsewhere.insert(id);
@@ -1055,20 +1147,28 @@ impl FirstPassEnd {
 
 /// Where a shard's next reader opens, over whatever its lease row says: a shard being read again,
 /// still marked finished there, opens where its previous reader did, and a shard the start position
-/// has yet to reach opens there first of all: the position is the later word of the two.
+/// has yet to reach opens there first of all: the position is the later word of the two. A seek to
+/// the tip is later than a position the previous reader was moved to and settled nothing from,
+/// which is dropped for the row's checkpoint or first record. A row with neither keeps it: the
+/// shard would otherwise open at a tip that has moved on since the seek, and skip records.
 fn opening_position(
     bus: &SeekState,
     shard: &str,
     row: &LeaseState,
     finished: bool,
-    previous: Option<&Reading>,
+    previous: &mut Option<Reading>,
 ) -> Option<ShardStart> {
+    let placed = row.checkpoint.is_some() || row.opened_at.is_some();
+    // The mark is taken whatever the row says.
+    if bus.take_tipped(shard) && placed {
+        previous.take_if(|reading| reading.passed_over.is_some());
+    }
     let owed = bus.take_owed(shard, row);
     let at_position = || bus.installed().map(ShardStart::Stream);
     let reached = at_position().filter(|_| owed && bus.history().is_some());
     if finished && bus.released() {
         reached
-            .or_else(|| previous.and_then(|reading| reading.rewind.clone()))
+            .or_else(|| previous.as_ref().and_then(|reading| reading.rewind.clone()))
             .or_else(at_position)
     } else {
         reached
@@ -1137,7 +1237,7 @@ async fn reach_back(
                     hold: Some(Hold::new(named_parents(shard), finished, true)),
                     started: None,
                 };
-                readers.insert(id.to_owned(), start_reader(subscription, key, opening));
+                readers.insert(id.to_owned(), start_reader(subscription, key, |_| opening));
             }
             Ok(None) => {}
             Err(err) => {
@@ -1155,10 +1255,13 @@ async fn reach_back(
 fn start_reader(
     subscription: &Arc<Subscription>,
     key: LeaseKey,
-    opening: Opening,
+    opening: impl FnOnce(&SeekState) -> Opening,
 ) -> JoinHandle<Option<Reading>> {
     let (seek_tx, seek_rx) = mpsc::unbounded_channel();
     subscription.bus.register(key.shard().to_owned(), seek_tx);
+    // Asked only now: a stream-wide seek either sends to the surface registered above or has
+    // left the shard its position by now.
+    let opening = opening(&subscription.bus);
     let gate = subscription.bus.gate(key.shard());
     if opening.from.is_some() {
         // The shard opens at a position, as after a seek: what its previous reader read is stale.
@@ -1461,7 +1564,7 @@ fn take_up(
         passed_over: Some(moved.passed_over),
     };
     *tracker = reading.watermark();
-    let _ = moved.done.send(Ok(()));
+    moved.done.send(Ok(()));
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1831,5 +1934,48 @@ async fn read_shard(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_config::{BehaviorVersion, SdkConfig};
+
+    use super::*;
+    use crate::clients::{Overrides, RuntimeClients};
+    use crate::lease::MemoryLeaseStore;
+
+    /// A shard read to its end keeps no seek surface, so a later seek leaves it nothing.
+    #[tokio::test]
+    async fn a_seek_leaves_a_finished_shard_no_position() {
+        let runtime = Handle::current();
+        let config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .build();
+        let core = Arc::new(Core {
+            client: RuntimeClients::homed(config, Overrides::default(), &runtime),
+            store: Arc::new(MemoryLeaseStore::default()),
+            owner: "instance-a".to_owned(),
+            closed: false.into(),
+            runtime,
+        });
+        let bus: SeekBus = Arc::new(SeekState::new(core));
+        for shard in ["ended", "restarting"] {
+            bus.register(shard.to_owned(), mpsc::unbounded_channel().0);
+        }
+        bus.shard_ended("ended");
+        bus.deregister("ended");
+        bus.deregister("restarting");
+
+        let seeker = ShardSeeker {
+            bus: Arc::clone(&bus),
+        };
+        seeker
+            .seek(KinesisPosition::Horizon)
+            .await
+            .expect("granted");
+
+        assert!(bus.take_owed("restarting", &LeaseState::default()));
+        assert!(!bus.take_owed("ended", &LeaseState::default()));
     }
 }
