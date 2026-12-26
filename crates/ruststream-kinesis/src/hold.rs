@@ -113,7 +113,7 @@ impl Hold {
             self.sought(&moved);
             self.tip =
                 (moved.start == ShardStart::Stream(StreamStart::Latest)).then_some(moved.iterator);
-            let _ = moved.done.send(Ok(()));
+            moved.done.send(Ok(()));
         }
     }
 

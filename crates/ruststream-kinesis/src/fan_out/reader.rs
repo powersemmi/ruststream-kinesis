@@ -33,7 +33,7 @@ use crate::message::{KPL_MAGIC, Received, SettleVia, Settlement};
 use crate::renewal::{Halt, LeaseKeeper, Lost};
 use crate::reposition::{Moved, Seeks};
 use crate::subscriber::{
-    KinesisSeeker, Opening, SeekBus, ShardSeek, Stamped, Subscription, lease_error,
+    Answer, KinesisSeeker, Opening, SeekBus, ShardSeek, Stamped, Subscription, lease_error,
 };
 use crate::track::Watermark;
 
@@ -346,7 +346,7 @@ impl ShardRead<'_> {
         &mut self,
         mut position: ShardStart,
         mut started: Option<oneshot::Sender<()>>,
-        mut landing: Vec<oneshot::Sender<Result<(), KinesisError>>>,
+        mut landing: Vec<Answer>,
     ) -> Stop {
         loop {
             if let Err(stop) = self.round(&mut position, &mut started, &mut landing).await {
@@ -361,7 +361,7 @@ impl ShardRead<'_> {
         &mut self,
         position: &mut ShardStart,
         started: &mut Option<oneshot::Sender<()>>,
-        landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
+        landing: &mut Vec<Answer>,
     ) -> Result<(), Stop> {
         self.take_seeks(position, landing).await;
         if let Some(at) = self.subscribed_at {
@@ -386,7 +386,7 @@ impl ShardRead<'_> {
         };
         self.subscribed_at = Some(Instant::now());
         for done in landing.drain(..) {
-            let _ = done.send(Ok(()));
+            done.send(Ok(()));
         }
         // The subscription is closed once the session returns, so none stays open while the
         // reader waits for its parents.
@@ -399,11 +399,7 @@ impl ShardRead<'_> {
     }
 
     /// Takes the seeks that arrived while no subscription was open; the last one wins.
-    async fn take_seeks(
-        &mut self,
-        position: &mut ShardStart,
-        landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
-    ) {
+    async fn take_seeks(&mut self, position: &mut ShardStart, landing: &mut Vec<Answer>) {
         while let Some(seek) = self.seeks.try_recv() {
             if let Some(moved) = self.seeks.apply(seek).await {
                 *position = self.reposition(moved, landing);
@@ -413,11 +409,7 @@ impl ShardRead<'_> {
 
     /// Starts a new reading at the sought position; its seek is answered once a subscription
     /// there opens.
-    fn reposition(
-        &mut self,
-        moved: Moved,
-        landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
-    ) -> ShardStart {
+    fn reposition(&mut self, moved: Moved, landing: &mut Vec<Answer>) -> ShardStart {
         if let Some(hold) = &mut self.hold {
             hold.sought(&moved);
         }
@@ -459,7 +451,7 @@ impl ShardRead<'_> {
     async fn refused(
         &mut self,
         failure: SubscribeFailure,
-        landing: &mut Vec<oneshot::Sender<Result<(), KinesisError>>>,
+        landing: &mut Vec<Answer>,
     ) -> Result<Option<Moved>, Stop> {
         let (source, gone) = match failure {
             SubscribeFailure::Service(err) => {
@@ -491,7 +483,7 @@ impl ShardRead<'_> {
         if let Some(stop) = stop {
             let reason = source.to_string();
             for done in landing.drain(..) {
-                let _ = done.send(Err(self.read_error(reason.as_str().into())));
+                done.send(Err(self.read_error(reason.as_str().into())));
             }
             self.report_last(source).await?;
             return Err(stop);
@@ -704,7 +696,7 @@ impl ShardRead<'_> {
     ) -> Result<(), Stop> {
         let reason = source.to_string();
         if let Some(moved) = self.report(self.read_error(source)).await? {
-            let _ = moved.done.send(Err(self.read_error(reason.into())));
+            moved.done.send(Err(self.read_error(reason.into())));
         }
         Ok(())
     }
@@ -1084,7 +1076,10 @@ mod tests {
     fn seek_to_horizon(reader: &Reader) {
         let (done, _landed) = oneshot::channel();
         let start = ShardStart::Stream(StreamStart::Horizon);
-        let sent = reader.seeks.send(ShardSeek { start, done });
+        let sent = reader.seeks.send(ShardSeek {
+            start,
+            done: done.into(),
+        });
         assert!(sent.is_ok(), "the reader takes seeks");
     }
 
@@ -1234,7 +1229,10 @@ mod tests {
         let mut first = Reader::opening(Arc::clone(&store), opening, vec![granted()], 8).await;
         let (done, landed) = oneshot::channel();
         let start = ShardStart::At("101".to_owned());
-        let sent = first.seeks.send(ShardSeek { start, done });
+        let sent = first.seeks.send(ShardSeek {
+            start,
+            done: done.into(),
+        });
         assert!(sent.is_ok(), "the reader takes seeks");
         let answer = landed.await.expect("the seek is answered");
         answer.expect("the record is granted");
@@ -1407,7 +1405,7 @@ mod tests {
             .seeks
             .send(ShardSeek {
                 start: ShardStart::Stream(StreamStart::Horizon),
-                done,
+                done: done.into(),
             })
             .expect("the reader takes seeks");
         let answered = tokio::time::timeout(Duration::from_secs(600), landed).await;
@@ -1435,7 +1433,7 @@ mod tests {
             .seeks
             .send(ShardSeek {
                 start: ShardStart::Stream(StreamStart::Horizon),
-                done,
+                done: done.into(),
             })
             .expect("the reader takes seeks");
         landed
@@ -1471,7 +1469,7 @@ mod tests {
             .seeks
             .send(ShardSeek {
                 start: ShardStart::Stream(StreamStart::Horizon),
-                done,
+                done: done.into(),
             })
             .expect("the reader takes seeks");
 
@@ -1491,7 +1489,7 @@ mod tests {
             .seeks
             .send(ShardSeek {
                 start: ShardStart::Stream(StreamStart::Horizon),
-                done,
+                done: done.into(),
             })
             .expect("the reader takes seeks");
         tokio::time::timeout(Duration::from_secs(600), landed)
