@@ -20,7 +20,8 @@ Otherwise it stays finished, so an old record of a key never follows a newer one
 A single instance takes every shard, unless the instance it replaces stopped without releasing its leases and they have not expired yet (ten seconds).
 A parent is read from the position to its end before its children start, and a child keeps its lease while it waits and then opens at the position too.
 The tip leaves closed shards alone.
-A reader that starts later in the run, after a failure or a takeover, resumes from its shard's checkpoint, or, without one, at the first record the shard's last reading read.
+A reader that starts again after a failure goes on from the checkpoint if this reading wrote it, else from the position: the checkpoint an earlier run left does not count.
+A reader that takes a shard over from another instance resumes from the shard's checkpoint, or, without one, at the first record the shard's last reading read.
 A child shard of a split or a merge with no checkpoint of its own opens at its oldest record, so no record of a resharded key is skipped.
 A sequence position names a record of a shard that is being read: on a shard this instance does not read, or one already read to its end, it is refused, and the service stops at startup.
 It suits a read model rebuilt from the retained stream on each boot.

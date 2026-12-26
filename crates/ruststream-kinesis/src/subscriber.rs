@@ -29,14 +29,16 @@ use tokio::task::JoinHandle;
 
 use crate::broker::Core;
 use crate::claim::StreamClaim;
-use crate::cursor::{Lineage, Reading, ShardStart, StreamStart, iterator_at, reopen_at, rewind_to};
+use crate::cursor::{
+    Lineage, PassedOver, Reading, Reopened, ShardStart, StreamStart, iterator_at, rewind_to,
+};
 use crate::envelope::{Envelope, Rsk};
 use crate::error::{KinesisError, sdk_err};
 use crate::fan_out::reader::{self as fan_out, FanOutReader};
 use crate::hold::{Hold, Polled};
 #[cfg(feature = "testing")]
 use crate::in_process::{LogDeliveries, LogSeeker};
-use crate::lease::{LeaseError, LeaseKey, LeaseState, LeaseStore, SHARD_END};
+use crate::lease::{LeaseError, LeaseKey, LeaseStore, SHARD_END};
 use crate::message::{
     KPL_MAGIC, KinesisMessage, KinesisPosition, Opened, Received, SettleVia, Settlement,
 };
@@ -288,8 +290,12 @@ impl Stamped {
 /// A read the service throttles is not a delivery failure: the reader waits one
 /// [`poll_interval`](crate::KinesisStream::poll_interval) and reads again from where it stopped.
 ///
-/// A reader that loses its shard iterator before a record is settled reads again from the first
-/// record it read, never from the tip: a failure costs a redelivery, never a skipped record.
+/// A reader that loses its shard iterator, or starts again after a failure, goes on from the
+/// shard's checkpoint, or without one from where its reading began. After a seek or a start
+/// position the checkpoint counts once this reading has written it or another instance has moved
+/// it; until then the reader goes back to where it was put, and one whose iterator expired to its
+/// first unsettled record. A failure costs a redelivery, never a skipped record. A reading at the tip that had
+/// read nothing has no place of its own and goes on from the shard's checkpoint.
 ///
 /// Dropping the subscriber stops the coordinator and every reader; unsettled records
 /// redeliver from the last checkpoint when the leases are next taken.
@@ -836,9 +842,9 @@ async fn coordinate(subscription: Arc<Subscription>, reading: oneshot::Sender<()
     let stream = descriptor.stream();
     // Leases are the stream's and the shard's together: shard ids repeat across streams.
     let stream_key: Arc<str> = Arc::from(stream);
-    let mut readers: HashMap<String, JoinHandle<Option<ShardStart>>> = HashMap::new();
-    // Where a reader that gave up had started reading its shard, for the shard's next reader.
-    let mut rewinds: HashMap<String, ShardStart> = HashMap::new();
+    let mut readers: HashMap<String, JoinHandle<Option<Reading>>> = HashMap::new();
+    // The reading of a reader that gave up, for the shard's next reader.
+    let mut rewinds: HashMap<String, Reading> = HashMap::new();
     let mut reading = Some(reading);
     // Filled on the first pass only: the readers' starting cursors, the errors held back until
     // `subscribe` has returned, and what a start position may reach.
@@ -944,7 +950,7 @@ impl FirstPassEnd {
     async fn finish(
         self,
         subscription: &Arc<Subscription>,
-        readers: &mut HashMap<String, JoinHandle<Option<ShardStart>>>,
+        readers: &mut HashMap<String, JoinHandle<Option<Reading>>>,
     ) {
         let Subscription { out, bus, .. } = subscription.as_ref();
         for cursor in self.positioned {
@@ -978,12 +984,14 @@ fn opening_position(
     bus: &SeekState,
     shard: &str,
     finished: bool,
-    rewind: Option<&ShardStart>,
+    previous: Option<&Reading>,
 ) -> Option<ShardStart> {
     let owed = bus.take_owed(shard);
     let at_position = || bus.installed().map(ShardStart::Stream);
     if finished && bus.released() {
-        rewind.cloned().or_else(at_position)
+        previous
+            .and_then(|reading| reading.rewind.clone())
+            .or_else(at_position)
     } else {
         at_position().filter(|_| owed && bus.history().is_some())
     }
@@ -1005,7 +1013,7 @@ struct FirstPass {
 async fn reach_back(
     subscription: &Arc<Subscription>,
     mut opened: FirstPass,
-    readers: &mut HashMap<String, JoinHandle<Option<ShardStart>>>,
+    readers: &mut HashMap<String, JoinHandle<Option<Reading>>>,
 ) -> Vec<KinesisError> {
     let Subscription {
         store,
@@ -1062,7 +1070,7 @@ fn start_reader(
     subscription: &Arc<Subscription>,
     key: LeaseKey,
     opening: Opening,
-) -> JoinHandle<Option<ShardStart>> {
+) -> JoinHandle<Option<Reading>> {
     let (seek_tx, seek_rx) = mpsc::unbounded_channel();
     subscription.bus.register(key.shard().to_owned(), seek_tx);
     spawn_reader(
@@ -1081,7 +1089,7 @@ fn spawn_reader(
     gate: Arc<AtomicU64>,
     seeks: mpsc::UnboundedReceiver<ShardSeek>,
     opening: Opening,
-) -> JoinHandle<Option<ShardStart>> {
+) -> JoinHandle<Option<Reading>> {
     let (runtime, key) = (&subscription.runtime, Arc::new(key));
     match &subscription.reader {
         ShardReader::Poll => runtime.spawn(read_shard(
@@ -1102,10 +1110,10 @@ fn spawn_reader(
     }
 }
 
-/// Drops the readers that stopped, keeping where each one that gave up had started reading.
+/// Drops the readers that stopped, keeping the reading of each one that gave up.
 fn forget_finished(
-    readers: &mut HashMap<String, JoinHandle<Option<ShardStart>>>,
-    rewinds: &mut HashMap<String, ShardStart>,
+    readers: &mut HashMap<String, JoinHandle<Option<Reading>>>,
+    rewinds: &mut HashMap<String, Reading>,
 ) {
     readers.retain(|shard, handle| {
         if !handle.is_finished() {
@@ -1255,8 +1263,8 @@ pub(crate) fn lease_error(key: &LeaseKey, source: LeaseError) -> KinesisError {
 /// How one reader takes up its shard.
 pub(crate) struct Opening {
     pub(crate) lineage: Lineage,
-    /// Where the shard's previous reader, which gave up, had started reading.
-    pub(crate) rewind: Option<ShardStart>,
+    /// The reading of the shard's previous reader, which gave up.
+    pub(crate) rewind: Option<Reading>,
     /// The start position of a shard that waited for its parents: it opens there, whatever its
     /// lease row says.
     pub(crate) from: Option<ShardStart>,
@@ -1267,14 +1275,16 @@ pub(crate) struct Opening {
 
 /// Fetches a reader's iterator from scratch: when it starts, and when it lost the one it had.
 ///
-/// The stored checkpoint always wins. A sought position reaches the readers that are live when
-/// the seek lands, `start_at(..)` included, since a subscription opens only once every reader of
-/// its first pass has its cursor; a reader that starts later, on a shard taken over from another
-/// instance or after a reader gave up, continues where the shard's last owner stopped instead of
-/// replaying the shard or skipping what was left unread. Without a checkpoint, the shard opens
-/// where its latest reading opened, as the lease row records it, or else where this instance
-/// started reading it (see [`reopen_at`]). `reading` is updated to the cursor the new iterator
-/// opens at, and says whether that reading is still to be recorded in the lease row.
+/// `from` names the position outright. Otherwise the stored checkpoint wins. A sought position
+/// reaches the readers that are live when the seek lands, `start_at(..)` included, since a
+/// subscription opens only once every reader of its first pass has its cursor; a reader that
+/// starts later, on a shard taken over from another instance or after a reader gave up, continues
+/// where the shard's last owner stopped instead of replaying the shard or skipping what was left
+/// unread. Without a checkpoint, the shard opens where its latest reading opened, as the lease row
+/// records it, or else where this instance started reading it. A reading a seek or a start
+/// position moved goes by its own place until the row's checkpoint changes (see
+/// [`Reading::reopen`]). `reading` is updated to the cursor the new iterator opens at, and says
+/// whether that reading is still to be recorded in the lease row.
 async fn initial_iterator(
     client: &aws_sdk_kinesis::Client,
     key: &LeaseKey,
@@ -1285,25 +1295,18 @@ async fn initial_iterator(
     reading: &mut Reading,
 ) -> Result<Option<String>, KinesisError> {
     let (stream, shard) = (key.stream(), key.shard());
-    let state = match from {
-        Some(_) => LeaseState::default(),
-        None => store.read(key).await.map_err(|e| lease_error(key, e))?,
+    let Reopened { start, recorded } = if let Some(start) = from {
+        Reopened {
+            start,
+            recorded: false,
+        }
+    } else {
+        let row = store.read(key).await.map_err(|e| lease_error(key, e))?;
+        let Some(reopened) = reading.reopen(row, lineage, bus.installed()) else {
+            return Ok(None);
+        };
+        reopened
     };
-    if state.checkpoint.as_deref() == Some(SHARD_END) {
-        return Ok(None);
-    }
-    // A shard with a checkpoint resumes from it whatever the row says of the opening, and one
-    // that reopens at the recorded opening has it recorded already.
-    let recorded = state.checkpoint.is_some() || state.opened_at.is_some();
-    let start = from.unwrap_or_else(|| {
-        reopen_at(
-            state.checkpoint,
-            state.opened_at,
-            reading.rewind.as_ref(),
-            lineage,
-            bus.installed(),
-        )
-    });
     let request = iterator_at(
         client
             .get_shard_iterator()
@@ -1330,11 +1333,12 @@ fn take_up(
     reading: &mut Reading,
 ) {
     *iterator = moved.iterator;
-    *tracker = Arc::new(Watermark::default());
     *reading = Reading {
         rewind: rewind_to(&moved.start),
         unrecorded: true,
+        passed_over: Some(moved.passed_over),
     };
+    *tracker = reading.watermark();
     let _ = moved.done.send(Ok(()));
 }
 
@@ -1345,7 +1349,7 @@ async fn read_shard(
     gate: Arc<AtomicU64>,
     commands: mpsc::UnboundedReceiver<ShardSeek>,
     opening: Opening,
-) -> Option<ShardStart> {
+) -> Option<Reading> {
     // Every exit path must deregister this shard's seek surface.
     struct BusGuard {
         bus: SeekBus,
@@ -1375,7 +1379,6 @@ async fn read_shard(
     // reposition the subscription from its per-delivery context.
     let seeker = KinesisSeeker::shards(Arc::clone(bus));
     let stream = descriptor.stream();
-    let mut tracker = Arc::new(Watermark::default());
     let Opening {
         lineage,
         rewind,
@@ -1383,10 +1386,12 @@ async fn read_shard(
         mut hold,
         started,
     } = opening;
-    let mut reading = Reading {
-        rewind,
-        unrecorded: false,
-    };
+    let mut reading = rewind.unwrap_or_default();
+    // A start position moves the reading, so the row's checkpoint is not its own.
+    if from.is_some() {
+        reading.passed_over = Some(PassedOver::look(store.as_ref(), &lease).await);
+    }
+    let mut tracker = reading.watermark();
     // A reader that waits for its turn fetches its cursor when the turn comes.
     let initial = if hold.as_ref().is_some_and(Hold::parked) {
         Ok(None)
@@ -1404,7 +1409,7 @@ async fn read_shard(
     };
     // The cursor is fixed, so the tip this shard opens at is the one `subscribe` promised.
     drop(started);
-    let mut seeks = Seeks::new(client, &lease, &gate, commands);
+    let mut seeks = Seeks::new(client, store.as_ref(), &lease, &gate, commands);
     let mut iterator = match initial {
         Ok(Some(iterator)) => iterator,
         // Empty until the hold gives the reader its turn.
@@ -1417,7 +1422,7 @@ async fn read_shard(
                 bus.owe(shard);
             }
             let _ = out.send(Stamped::unstamped(Err(err))).await;
-            return reading.rewind;
+            return Some(reading);
         }
     };
     // Renewed between reads and while the reader waits, so a consumer slower than the lease does
@@ -1443,7 +1448,7 @@ async fn read_shard(
                     let _ = store.release(&lease, owner).await;
                     return None;
                 }
-                Err(Halt::Lost) => return reading.rewind,
+                Err(Halt::Lost) => return Some(reading),
             }
         };
         if turn.is_some() {
@@ -1455,9 +1460,11 @@ async fn read_shard(
                 }
                 Err(Halt::Lost) => {
                     bus.owe(shard);
-                    return reading.rewind;
+                    return Some(reading);
                 }
             };
+            reading.passed_over = Some(PassedOver::look(store.as_ref(), &lease).await);
+            tracker = reading.watermark();
             match initial_iterator(
                 client,
                 &lease,
@@ -1475,7 +1482,7 @@ async fn read_shard(
                     drop(seeks);
                     bus.owe(shard);
                     let _ = out.send(Stamped::unstamped(Err(err))).await;
-                    return reading.rewind;
+                    return Some(reading);
                 }
             }
         }
@@ -1494,7 +1501,7 @@ async fn read_shard(
         // Fenced: stop immediately, without checkpointing - the new owner replays from the last
         // checkpoint, which at-least-once permits.
         if keeper.renew_if_due().await.is_err() {
-            return reading.rewind;
+            return Some(reading);
         }
 
         // The generation these deliveries are read under. Only this reader moves it on a seek, so
@@ -1528,7 +1535,7 @@ async fn read_shard(
                             Ok(true) => reading.unrecorded = false,
                             // Fenced, or the store cannot say: stop as a failed renew does, and
                             // hand the shard's next reader the place this one started.
-                            Ok(false) | Err(_) => return reading.rewind,
+                            Ok(false) | Err(_) => return Some(reading),
                         }
                     }
                     let data = record.data.as_ref();
@@ -1547,7 +1554,7 @@ async fn read_shard(
                                 continue 'reading;
                             }
                             Err(Halt::Closed) => return None,
-                            Err(Halt::Lost) => return reading.rewind,
+                            Err(Halt::Lost) => return Some(reading),
                         }
                     }
                     let settlement = SettleVia::Checkpoint(Settlement {
@@ -1582,7 +1589,7 @@ async fn read_shard(
                             let _ = store.release(&lease, owner).await;
                             return None;
                         }
-                        Err(Halt::Lost) => return reading.rewind,
+                        Err(Halt::Lost) => return Some(reading),
                     }
                 }
 
@@ -1591,7 +1598,7 @@ async fn read_shard(
                     // finished so the coordinator may start its children.
                     while !tracker.drained() && !out.is_closed() {
                         if keeper.renew_if_due().await.is_err() {
-                            return reading.rewind;
+                            return Some(reading);
                         }
                         tokio::select! {
                             // A seek here comes from a handler whose delivery the shard waits
@@ -1659,7 +1666,7 @@ async fn read_shard(
                             continue;
                         }
                         Err(Halt::Closed) => return None,
-                        Err(Halt::Lost) => return reading.rewind,
+                        Err(Halt::Lost) => return Some(reading),
                     }
                 }
                 if fatal {
@@ -1671,12 +1678,12 @@ async fn read_shard(
                     let _ = store.release(&lease, owner).await;
                     // The coordinator hands this to the shard's next reader, which would
                     // otherwise open at the tip and skip what this one read and left unsettled.
-                    return reading.rewind;
+                    return Some(reading);
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 // A failed read leaves the iterator good, so the reader retries it. An expired
-                // one is refetched from the checkpoint, or without one from where this reader
-                // started reading: never the tip, which would skip what was not yet read.
+                // one is refetched from the first record not settled yet; with none, where
+                // `Reading::reopen` says. Never the tip, which would skip what was not yet read.
                 if expired {
                     match initial_iterator(
                         client,
@@ -1684,7 +1691,7 @@ async fn read_shard(
                         bus,
                         store.as_ref(),
                         lineage,
-                        None,
+                        tracker.unsettled().map(ShardStart::At),
                         &mut reading,
                     )
                     .await

@@ -5,7 +5,8 @@
 //! by parsing the 129-digit decimal sequence numbers).
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Default)]
 struct TrackState {
@@ -18,9 +19,27 @@ struct TrackState {
 #[derive(Debug, Default)]
 pub(crate) struct Watermark {
     state: Mutex<TrackState>,
+    /// Raised by the first checkpoint write that lands, for a reading that has to know (see
+    /// [`Reading::watermark`](crate::cursor::Reading::watermark)).
+    written: Option<Arc<AtomicBool>>,
 }
 
 impl Watermark {
+    /// A watermark that raises `written` when a checkpoint of its records is written.
+    pub(crate) fn marking(written: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            written,
+            ..Self::default()
+        }
+    }
+
+    /// Records that the store took a checkpoint from this watermark.
+    pub(crate) fn checkpoint_written(&self) {
+        if let Some(written) = &self.written {
+            written.store(true, Ordering::Release);
+        }
+    }
+
     /// Registers a delivery; returns its tracking index.
     pub(crate) fn deliver(&self, sequence: &str) -> u64 {
         let mut state = self.state.lock().expect("watermark mutex poisoned");
@@ -51,6 +70,17 @@ impl Watermark {
         advanced
     }
 
+    /// The first delivery not settled yet, which is where reading again loses nothing. `None` when
+    /// every delivery has settled, or none was made.
+    pub(crate) fn unsettled(&self) -> Option<String> {
+        self.state
+            .lock()
+            .expect("watermark mutex poisoned")
+            .pending
+            .first_key_value()
+            .map(|(_, (sequence, _))| sequence.clone())
+    }
+
     /// Whether every registered delivery has settled (used before closing a finished shard).
     pub(crate) fn drained(&self) -> bool {
         self.state
@@ -75,9 +105,11 @@ mod tests {
         // Settling out of order does not advance past the gap.
         assert_eq!(track.settle(b), None);
         assert_eq!(track.settle(c), None);
+        assert_eq!(track.unsettled(), Some("100".to_owned()));
         // Settling the front releases the whole contiguous run.
         assert_eq!(track.settle(a), Some("102".to_owned()));
         assert!(track.drained());
+        assert_eq!(track.unsettled(), None);
     }
 
     #[test]

@@ -12,12 +12,11 @@ use std::future;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aws_sdk_kinesis::error::DisplayErrorContext;
-use aws_sdk_kinesis::operation::get_records::GetRecordsError;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::cursor::{ShardStart, iterator_at};
+use crate::cursor::{PassedOver, ShardStart, iterator_at};
 use crate::error::{KinesisError, sdk_err};
-use crate::lease::LeaseKey;
+use crate::lease::{LeaseKey, LeaseStore};
 use crate::renewal::{Halt, LeaseKeeper};
 use crate::subscriber::ShardSeek;
 
@@ -26,13 +25,15 @@ pub(crate) struct Moved {
     /// An iterator at the sought position.
     pub(crate) iterator: String,
     pub(crate) start: ShardStart,
+    /// What the lease row held when the reading moved.
+    pub(crate) passed_over: PassedOver,
     /// Answered by the reader once it reads from the position.
     pub(crate) done: oneshot::Sender<Result<(), KinesisError>>,
 }
 
 /// What a look past a sought tip found.
 pub(crate) enum PastTip {
-    /// Nothing yet: look again with this iterator.
+    /// Nothing yet, or the look failed and may be repeated: look again with this iterator.
     Quiet(String),
     /// The first record after the tip, by its sequence number.
     Record(String),
@@ -45,6 +46,7 @@ pub(crate) enum PastTip {
 /// The seek commands of one shard's reader, and what granting one takes.
 pub(crate) struct Seeks<'a> {
     client: &'a aws_sdk_kinesis::Client,
+    store: &'a dyn LeaseStore,
     lease: &'a LeaseKey,
     /// The shard's delivery generation, which a granted seek moves on.
     gate: &'a AtomicU64,
@@ -54,12 +56,14 @@ pub(crate) struct Seeks<'a> {
 impl<'a> Seeks<'a> {
     pub(crate) fn new(
         client: &'a aws_sdk_kinesis::Client,
+        store: &'a dyn LeaseStore,
         lease: &'a LeaseKey,
         gate: &'a AtomicU64,
         commands: mpsc::UnboundedReceiver<ShardSeek>,
     ) -> Self {
         Self {
             client,
+            store,
             lease,
             gate,
             commands,
@@ -103,6 +107,7 @@ impl<'a> Seeks<'a> {
                     return Some(Moved {
                         iterator,
                         start: seek.start,
+                        passed_over: PassedOver::look(self.store, self.lease).await,
                         done: seek.done,
                     });
                 }
@@ -127,10 +132,13 @@ impl<'a> Seeks<'a> {
                 (None, Some(next)) => PastTip::Quiet(next),
                 (None, None) => PastTip::End,
             },
+            // Throttled, failed inside the service, or never answered: the iterator is still good,
+            // and once it expires the service says so.
             Err(err)
-                if err
-                    .as_service_error()
-                    .is_some_and(GetRecordsError::is_provisioned_throughput_exceeded_exception) =>
+                if err.as_service_error().is_none_or(|err| {
+                    err.is_provisioned_throughput_exceeded_exception()
+                        || err.is_internal_failure_exception()
+                }) =>
             {
                 PastTip::Quiet(iterator)
             }
