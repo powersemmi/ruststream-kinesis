@@ -36,11 +36,11 @@ fn app(messages: usize) -> Pending {
     common::pending(messages, &[], |b| b.include(consume))
 }
 
-// The longest run took 19,411 blocks: 7,152 per thousand deliveries over the base run, the rest
-// the start of the service, the consumer's registration and the first subscription. The limit
-// this declares is 19,664, a little over one percent above it and below what one more allocation
-// per message would reach.
-#[library_benchmark(config = common::config_every(7_182, 1_000, 5_300))]
+// The longest run took 19,756 blocks: 7,141 per thousand deliveries over the base run, the rest
+// the start of the service, the consumer's registration, the request that checks the start
+// position and the first subscription. The limit this declares is 19,964, about one percent above
+// it and below what one more allocation per message would reach.
+#[library_benchmark(config = common::config_every(7_182, 1_000, 5_600))]
 #[bench::first(app(1))]
 #[bench::base(app(MESSAGES))]
 #[bench::twice(app(2 * MESSAGES))]
