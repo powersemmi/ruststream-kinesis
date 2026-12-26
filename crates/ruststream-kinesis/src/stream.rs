@@ -41,7 +41,8 @@ use crate::subscriber::KinesisSubscriber;
 /// The subscription lists the stream's shards and lists them again as splits and merges change
 /// the set, takes a lease per shard, and runs one reader per shard it holds. A child of a split
 /// or a merge starts only after its parents are fully consumed, which keeps per-key ordering
-/// across resharding.
+/// across resharding. A parent that retention has removed from the stream holds no child back once
+/// its reader here has stopped.
 ///
 /// A broker reads a stream through one subscription: a second subscription to the same stream
 /// on one broker is refused when it opens. A second [`KinesisBroker`](crate::KinesisBroker) with

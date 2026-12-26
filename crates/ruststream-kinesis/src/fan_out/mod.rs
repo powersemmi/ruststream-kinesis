@@ -8,7 +8,7 @@
 mod consumer;
 pub(crate) mod reader;
 #[cfg(test)]
-mod recordings;
+pub(crate) mod recordings;
 
 use std::future::{Future, ready};
 
@@ -118,7 +118,7 @@ impl ConsumerName {
 /// deregisters it. A stream takes at most 20 consumers.
 ///
 /// Everything else is the polling form's: shards are listed and leased the same way, a shard
-/// resumes from its checkpoint, `start_at(..)` names where a shard without one opens, an ack is a
+/// resumes from its checkpoint, `start_at(..)` opens them at its position instead, an ack is a
 /// per-shard checkpoint, and the subscriber is the same [`KinesisSubscriber`]. Checkpoints are
 /// keyed by stream and shard, so a service that moves between this form and
 /// [`KinesisStream`](crate::KinesisStream) resumes where it stopped. A broker reads a stream

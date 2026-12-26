@@ -54,8 +54,11 @@ pub(crate) const KPL_MAGIC: [u8; 4] = [0xF3, 0x89, 0x9A, 0xC2];
 ///
 /// Without a position a subscription resumes from the stored checkpoint of each shard, and
 /// starts at the tip on a shard that has none. A position given to `start_at(..)` applies to
-/// the shards the subscription opens with; a shard it takes on later resumes from its
-/// checkpoint.
+/// the shards this instance takes when the subscription opens; a shard it takes on later resumes
+/// from its checkpoint. A position in the past also reads the shards a split or a merge closed,
+/// each before its children, which then open at the position. A shard already read to its end is
+/// read again only when this instance took all of its children too, so no record of a parent
+/// follows a newer one of its child.
 ///
 /// Opening a subscription returns once every shard it took has its reader and its starting
 /// cursor, so the tip is the moment the subscription opened: a record published after that is

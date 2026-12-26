@@ -51,7 +51,7 @@ fn test_endpoint() -> Option<String> {
 
 /// The AWS configuration both the broker and the lease store are built from, pointed at the
 /// stack: one stack answers for both services.
-async fn config(endpoint: &str) -> SdkConfig {
+pub(crate) async fn config(endpoint: &str) -> SdkConfig {
     aws_config::defaults(BehaviorVersion::latest())
         .endpoint_url(endpoint)
         .region(Region::new("us-east-1"))
@@ -67,7 +67,7 @@ fn unique(name: &str) -> String {
 
 /// Creates the lease table the store documents - a string partition key named `lease_key` and
 /// nothing else - and waits until it is usable.
-async fn provision_table(config: &SdkConfig, table: &str) -> aws_sdk_dynamodb::Client {
+pub(crate) async fn provision_table(config: &SdkConfig, table: &str) -> aws_sdk_dynamodb::Client {
     let client = aws_sdk_dynamodb::Client::new(config);
     client
         .create_table()
