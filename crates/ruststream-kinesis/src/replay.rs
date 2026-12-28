@@ -2415,7 +2415,7 @@ mod tests {
     }
 
     /// With neither a checkpoint nor a first record in the row, a seek to the tip leaves the next
-    /// reader where the last reading was: the tip has moved on by its start.
+    /// reader the time of the seek: the tip has moved on by its start.
     #[tokio::test(start_paused = true)]
     async fn a_seek_to_the_tip_over_an_empty_row_skips_nothing() {
         for form in [Form::Polling, Form::FanOut] {
@@ -2448,7 +2448,7 @@ mod tests {
             let starts = shard.starts();
             assert_eq!(
                 starts.first().map(String::as_str),
-                Some("TRIM_HORIZON"),
+                Some("AT_TIMESTAMP"),
                 "{form:?}: {starts:?}"
             );
             assert_eq!(seen, ["1", "2", "3", "4"], "{form:?}");

@@ -4,6 +4,7 @@
 mod broker;
 mod claim;
 mod clients;
+mod clock;
 mod context;
 mod cursor;
 #[cfg(feature = "dynamodb-lease")]

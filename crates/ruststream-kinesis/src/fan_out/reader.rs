@@ -141,6 +141,7 @@ pub(crate) async fn read_shard(
         subscription.store.as_ref(),
         &lease,
         &gate,
+        subscription.bus.clock(),
         commands,
     );
     let reading = rewind.unwrap_or_default();
@@ -245,9 +246,10 @@ impl ShardRead<'_> {
         if let Some(from) = from {
             let store = self.subscription.store.as_ref();
             self.reading = Reading {
-                rewind: rewind_to(&from),
+                rewind: Some(rewind_to(&from, self.subscription.bus.clock())),
                 unrecorded: true,
                 passed_over: Some(PassedOver::look(store, self.lease).await),
+                missed: None,
             };
             self.tracker = self.reading.watermark();
             return Ok(Some(from));
@@ -263,7 +265,7 @@ impl ShardRead<'_> {
         else {
             return Ok(None);
         };
-        self.reading.rewind = rewind_to(&start);
+        self.reading.rewind = Some(rewind_to(&start, self.subscription.bus.clock()));
         self.reading.unrecorded = !recorded;
         Ok(Some(start))
     }
@@ -315,9 +317,10 @@ impl ShardRead<'_> {
             Ok(start) => {
                 let store = subscription.store.as_ref();
                 self.reading = Reading {
-                    rewind: rewind_to(&start),
+                    rewind: Some(rewind_to(&start, subscription.bus.clock())),
                     unrecorded: true,
                     passed_over: Some(PassedOver::look(store, self.lease).await),
+                    missed: None,
                 };
                 self.tracker = self.reading.watermark();
                 Ok(start)
@@ -372,6 +375,13 @@ impl ShardRead<'_> {
         // granted seek, which bumps the gate, makes them all stale.
         let epoch = self.gate.load(Ordering::Acquire);
         let subscribed = self.subscribe(position).await;
+        // The tip was asked for by this attempt. Whatever becomes of it, a later one asks from
+        // that time: a second `LATEST` would skip what was published in between.
+        if *position == ShardStart::Stream(StreamStart::Latest)
+            && let Some(asked) = &self.reading.rewind
+        {
+            position.clone_from(asked);
+        }
         // The position is fixed now, so a tip this shard opens at is the one `subscribe`
         // promised.
         drop(started.take());
@@ -416,9 +426,10 @@ impl ShardRead<'_> {
         // A sought position is a reading of its own: its first record becomes the place the
         // shard's next owner opens at.
         self.reading = Reading {
-            rewind: rewind_to(&moved.start),
+            rewind: Some(moved.rewind),
             unrecorded: true,
             passed_over: Some(moved.passed_over),
+            missed: None,
         };
         self.tracker = self.reading.watermark();
         landing.push(moved.done);
@@ -582,7 +593,8 @@ impl ShardRead<'_> {
                         stream = self.stream(),
                         shard = self.shard(),
                         error = %DisplayErrorContext(&err),
-                        "the fan-out subscription broke; subscribing again from where it stopped",
+                        "the fan-out subscription broke; subscribing again after the last record read, \
+                         or from where this reading began",
                     );
                     self.failed()?;
                     return Ok(Session::Ended);
@@ -620,10 +632,7 @@ impl ShardRead<'_> {
 
     /// One record, the way the polling reader hands it out.
     async fn forward(&mut self, record: Record, epoch: u64) -> Result<Option<Moved>, Stop> {
-        if self.reading.rewind.is_none() {
-            // Opened at the tip: the first record read is where it started.
-            self.reading.rewind = Some(ShardStart::At(record.sequence_number().to_owned()));
-        }
+        self.reading.first_record(record.sequence_number());
         if self.reading.unrecorded {
             // Recorded before the record is handed out: an owner that takes the shard over after
             // this point opens at this record, not at its own start.
@@ -801,11 +810,13 @@ fn starting_position(
     let builder = match start {
         ShardStart::Stream(StreamStart::Latest) => builder.r#type(ShardIteratorType::Latest),
         ShardStart::Stream(StreamStart::Horizon) => builder.r#type(ShardIteratorType::TrimHorizon),
-        ShardStart::Stream(StreamStart::Timestamp(millis)) => builder
-            .r#type(ShardIteratorType::AtTimestamp)
-            .timestamp(DateTime::from_millis(
-                i64::try_from(*millis).unwrap_or(i64::MAX),
-            )),
+        ShardStart::Stream(StreamStart::Timestamp(millis)) | ShardStart::TipAsked(millis) => {
+            builder
+                .r#type(ShardIteratorType::AtTimestamp)
+                .timestamp(DateTime::from_millis(
+                    i64::try_from(*millis).unwrap_or(i64::MAX),
+                ))
+        }
         ShardStart::At(sequence) => builder
             .r#type(ShardIteratorType::AtSequenceNumber)
             .sequence_number(sequence),
@@ -1304,7 +1315,10 @@ mod tests {
         )
         .await;
         assert!(reader.finished().await.is_none());
-        assert_eq!(starting_positions(&reader.replay), ["LATEST", "LATEST"]);
+        assert_eq!(
+            starting_positions(&reader.replay),
+            ["LATEST", "AT_TIMESTAMP"]
+        );
         assert_eq!(started.elapsed(), RESUBSCRIBE_GAP);
     }
 
@@ -1370,7 +1384,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_tip_that_reported_no_record_is_subscribed_at_the_tip_again() {
+    async fn a_tip_that_reported_no_record_is_subscribed_again_from_when_it_was_asked_for() {
         let mut reader = Reader::start(
             vec![
                 subscription(&[Frame::Event(&[], Some(NO_CONTINUATION))]),
@@ -1380,7 +1394,10 @@ mod tests {
         )
         .await;
         assert!(reader.finished().await.is_none());
-        assert_eq!(starting_positions(&reader.replay), ["LATEST", "LATEST"]);
+        assert_eq!(
+            starting_positions(&reader.replay),
+            ["LATEST", "AT_TIMESTAMP"]
+        );
     }
 
     /// A closed shard waits for its records to settle, and a seek made meanwhile, from the
