@@ -2084,7 +2084,13 @@ async fn read_shard(
                     )
                     .await
                     {
-                        Ok(Some(fresh)) => iterator = fresh,
+                        Ok(Some(fresh)) => {
+                            iterator = fresh;
+                            // The records are delivered again, so they are tracked again: one that
+                            // was retried never settles in the old watermark, and would hold the
+                            // checkpoint and the shard's end back for good.
+                            tracker = reading.watermark();
+                        }
                         Ok(None) => return None,
                         Err(_) => {}
                     }
