@@ -183,6 +183,12 @@ pub(crate) struct SeekState {
 
 pub(crate) type SeekBus = Arc<SeekState>;
 
+/// The subscription's position, and when the tip was asked for, before a seek replaced them.
+struct Installed {
+    start: Option<StreamStart>,
+    tip_asked: Asked,
+}
+
 /// When the tip was asked for.
 #[derive(Debug, Clone, Copy)]
 enum Asked {
@@ -248,8 +254,28 @@ impl SeekState {
         self.lock_shards().get(shard).cloned().flatten()
     }
 
-    fn install(&self, start: StreamStart) {
-        *self.start.lock().expect("seek state mutex poisoned") = Some(start);
+    /// Makes `start` the subscription's position, and returns what a refusal puts back.
+    fn install(&self, start: StreamStart) -> Installed {
+        let before = Installed {
+            start: Self::lock(&self.start).replace(start),
+            tip_asked: *Self::lock(&self.tip_asked),
+        };
+        if start == StreamStart::Latest {
+            *Self::lock(&self.tip_asked) = Asked::Here(Instant::now());
+            self.fix_tip_asked();
+        }
+        before
+    }
+
+    /// Puts back what the refused position `start` replaced, unless a later seek has replaced it.
+    fn withdraw(&self, start: StreamStart, before: &Installed) {
+        let mut installed = Self::lock(&self.start);
+        if *installed == Some(start) {
+            *installed = before.start;
+            drop(installed);
+            // A later seek to the tip that lands in between is dated too early, which skips nothing.
+            *Self::lock(&self.tip_asked) = before.tip_asked;
+        }
     }
 
     /// The lease row of `shard` as first seen under another instance, if a position of the whole
@@ -869,12 +895,8 @@ impl ShardSeeker {
     async fn seek_stream(&self, start: StreamStart) -> Result<(), KinesisError> {
         // Installed before the broadcast, so a reader the coordinator starts while the seek is
         // under way, on a shard with no checkpoint, opens at the position instead of at the tip.
-        self.bus.install(start);
+        let before = self.bus.install(start);
         let asked = self.bus.clock.now();
-        if start == StreamStart::Latest {
-            *SeekState::lock(&self.bus.tip_asked) = Asked::Here(Instant::now());
-            self.bus.fix_tip_asked();
-        }
         // A block, so the guard is gone before the answers are awaited.
         let waits = {
             let mut waits = Vec::new();
@@ -912,6 +934,11 @@ impl ShardSeeker {
                 .map(async |wait| wait.await.unwrap_or(Ok(()))),
         )
         .await;
+        // Refused by every shard, it moved nothing, and a shard opened later must not open there:
+        // it would skip what the caller was told is still being read.
+        if !answers.is_empty() && answers.iter().all(Result::is_err) {
+            self.bus.withdraw(start, &before);
+        }
         answers.into_iter().collect()
     }
 }
