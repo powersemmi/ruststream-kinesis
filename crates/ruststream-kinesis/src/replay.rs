@@ -992,6 +992,39 @@ mod tests {
         assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
     }
 
+    /// A record the handler retried holds the checkpoint until it is handled. An expired iterator
+    /// reads it again, and once every record is handled the checkpoint follows.
+    #[tokio::test(start_paused = true)]
+    async fn a_retried_record_read_again_after_an_expired_iterator_lets_the_checkpoint_go() {
+        let store = Arc::new(MemoryLeaseStore::default());
+        left(&store, "s", Some("0")).await;
+        let expired = AtomicBool::new(false);
+        let mut subscriber = opened(&store, move |request| {
+            four_records(&request, |read| {
+                (read == 4 && !expired.swap(true, Ordering::Relaxed))
+                    .then_some("ExpiredIteratorException")
+            })
+        })
+        .await;
+
+        let mut seen = Vec::new();
+        let mut stream = pin!(subscriber.stream());
+        while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
+            let delivery = delivery.expect("a delivery");
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            if seen.len() == 2 {
+                assert!(delivery.nack(true).await.is_err(), "a log cannot requeue");
+            } else {
+                delivery.ack().await.expect("the checkpoint is written");
+            }
+        }
+
+        assert_eq!(seen, ["1", "2", "3", "4", "2", "3", "4"]);
+        let row = store.read(&LeaseKey::new("orders", "s")).await;
+        let checkpoint = row.expect("the store answers").checkpoint;
+        assert_eq!(checkpoint.as_deref(), Some("4"));
+    }
+
     /// The service refuses the shard's first iterator, so the start position finds no reader to
     /// move: the shard's next reader opens there, not at the checkpoint of the earlier run.
     #[tokio::test(start_paused = true)]
