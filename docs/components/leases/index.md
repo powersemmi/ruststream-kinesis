@@ -23,6 +23,8 @@ Before a reader hands out the first record it read, it [records](api:ruststream_
 A reader starts after the checkpoint the store [reads](api:ruststream_kinesis::LeaseStore::read) back as [`LeaseState`](api:ruststream_kinesis::LeaseState).
 Without a checkpoint it starts at the record the shard's last reading opened at, so an instance that takes a shard over delivers again what the previous owner read and had not settled.
 A shard that has neither opens at the subscription's start position, the tip unless `start_at` names another.
+While the process lives, a reader that has read nothing from the tip opens again at the time it asked for the tip, so a break in reading skips no record.
+So does a shard the subscription could not open at its start, one another instance held included: it opens at the time the subscription began.
 A shard read to its end is checkpointed as `SHARD_END`, which lets its children start, and then [released](api:ruststream_kinesis::LeaseStore::release).
 A reader that stops also releases its shard, so the next owner need not wait for the lease to expire.
 Each call names the shard by its [`LeaseKey`](./lease-key.md), so one store serves every stream of a broker.

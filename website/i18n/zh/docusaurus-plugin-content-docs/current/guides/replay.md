@@ -51,7 +51,7 @@ import TabItem from '@theme/TabItem';
 </TabItem>
 </Tabs>
 
-[`start_at(KinesisPosition::horizon())`](../components/positions/start-at.md) 在每个分片的裁剪起点（trim horizon），即流仍保留的最旧记录处，打开该分片。它在每次启动时生效，作用于订阅开始时打开的分片，并优先于任何已存储的[检查点](checkpoints.md)。不用 `start_at` 时，分片从它的检查点之后继续，没有检查点时在最新处打开。
+[`start_at(KinesisPosition::horizon())`](../components/positions/start-at.md) 在每个分片的裁剪起点（trim horizon），即流仍保留的最旧记录处，打开该分片。它在每次启动时生效，作用于订阅开始时打开的分片，并优先于任何已存储的[检查点](checkpoints.md)。不用 `start_at` 时，分片从它的检查点之后继续，没有检查点时在最新处打开。服务运行期间，如果某个分片在最新处还没有读到任何记录而读取中断，什么都不会漏掉：分片会从当初请求最新处的时刻重新打开。
 
 [`KinesisPosition`](../components/positions/index.md) 有四种位置：
 

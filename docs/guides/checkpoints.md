@@ -68,6 +68,7 @@ The default [`MemoryLeaseStore`](../components/leases/memory-lease-store.md) liv
 [`DynamoLeaseStore`](../components/leases/dynamo-lease-store.md) keeps the checkpoints in a table, and a restarted service resumes where the last one stopped.
 A shard with no checkpoint opens at the first record its last reading read, which the store keeps beside the checkpoint.
 A shard nobody has read opens where [`start_at`](../components/positions/start-at.md) says, and at the tip when nothing says otherwise ([Replay and seeking](replay.md)).
+While the service runs, a shard that has read nothing from its tip and has to open again does so at the time it first asked for the tip.
 
 A held record does not come back while the same reader holds the shard.
 To read it again without a restart, a handler [seeks](replay.md) back to it.

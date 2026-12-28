@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use aws_sdk_kinesis::error::DisplayErrorContext;
 use tokio::sync::mpsc;
 
-use crate::cursor::{PassedOver, ShardStart, iterator_at};
+use crate::clock::ServerClock;
+use crate::cursor::{PassedOver, ShardStart, iterator_at, rewind_to};
 use crate::error::{KinesisError, sdk_err};
 use crate::lease::{LeaseKey, LeaseStore};
 use crate::renewal::{Halt, LeaseKeeper};
@@ -25,6 +26,8 @@ pub(crate) struct Moved {
     /// An iterator at the sought position.
     pub(crate) iterator: String,
     pub(crate) start: ShardStart,
+    /// Where the new reading goes back to while it has read nothing.
+    pub(crate) rewind: ShardStart,
     /// What the lease row held when the reading moved.
     pub(crate) passed_over: PassedOver,
     /// Answered by the reader once it reads from the position.
@@ -50,6 +53,7 @@ pub(crate) struct Seeks<'a> {
     lease: &'a LeaseKey,
     /// The shard's delivery generation, which a granted seek moves on.
     gate: &'a AtomicU64,
+    clock: &'a ServerClock,
     commands: mpsc::UnboundedReceiver<ShardSeek>,
 }
 
@@ -59,6 +63,7 @@ impl<'a> Seeks<'a> {
         store: &'a dyn LeaseStore,
         lease: &'a LeaseKey,
         gate: &'a AtomicU64,
+        clock: &'a ServerClock,
         commands: mpsc::UnboundedReceiver<ShardSeek>,
     ) -> Self {
         Self {
@@ -66,6 +71,7 @@ impl<'a> Seeks<'a> {
             store,
             lease,
             gate,
+            clock,
             commands,
         }
     }
@@ -100,6 +106,8 @@ impl<'a> Seeks<'a> {
             .get_shard_iterator()
             .stream_name(stream)
             .shard_id(shard);
+        // Before the request: a seek to the tip goes back to when it asked.
+        let rewind = rewind_to(&seek.start, self.clock);
         let source = match iterator_at(request, &seek.start).send().await {
             Ok(output) => match output.shard_iterator {
                 Some(iterator) => {
@@ -107,6 +115,7 @@ impl<'a> Seeks<'a> {
                     return Some(Moved {
                         iterator,
                         start: seek.start,
+                        rewind,
                         passed_over: PassedOver::look(self.store, self.lease).await,
                         done: seek.done,
                     });

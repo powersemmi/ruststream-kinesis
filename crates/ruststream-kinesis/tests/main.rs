@@ -20,3 +20,4 @@ mod shards_kinesis;
 mod split_instances_kinesis;
 mod split_start_kinesis;
 mod streams_kinesis;
+mod tip_kinesis;

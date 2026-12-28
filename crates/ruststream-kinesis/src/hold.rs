@@ -45,6 +45,8 @@ pub(crate) struct Hold {
 #[derive(Debug)]
 struct Sought {
     start: ShardStart,
+    /// Where a reading left at a sought tip goes back to: when the seek asked for it.
+    rewind: ShardStart,
     /// What the lease row held when the seek was granted.
     passed_over: PassedOver,
 }
@@ -80,6 +82,7 @@ impl Hold {
     pub(crate) fn sought(&mut self, moved: &Moved) {
         self.sought = Some(Sought {
             start: moved.start.clone(),
+            rewind: moved.rewind.clone(),
             passed_over: moved.passed_over.clone(),
         });
     }
@@ -89,11 +92,26 @@ impl Hold {
     /// position of the whole stream is owed to the shard.
     pub(crate) fn leave(&self, bus: &SeekState, shard: &str, reading: &mut Reading) {
         match &self.sought {
-            Some(Sought { start, passed_over }) if !matches!(start, ShardStart::Stream(_)) => {
+            Some(Sought {
+                start,
+                rewind,
+                passed_over,
+            }) if !matches!(
+                start,
+                ShardStart::Stream(StreamStart::Horizon | StreamStart::Timestamp(_))
+            ) =>
+            {
+                // A tip still being followed has read nothing: it is left by its time.
+                let place = if matches!(start, ShardStart::Stream(_)) {
+                    rewind
+                } else {
+                    start
+                };
                 *reading = Reading {
-                    rewind: Some(start.clone()),
+                    rewind: Some(place.clone()),
                     unrecorded: true,
                     passed_over: Some(passed_over.clone()),
+                    missed: None,
                 };
             }
             _ => bus.owe(shard),
@@ -246,18 +264,22 @@ mod tests {
     use futures::StreamExt;
     use ruststream::{IncomingMessage, Seekable, Seeker, Settle, Subscriber};
     use tokio::runtime::Handle;
+    use tokio::sync::oneshot;
     use tokio::time::timeout;
 
+    use super::Hold;
     use crate::broker::Core;
     use crate::claim::ReadStreams;
     use crate::clients::{Overrides, RuntimeClients};
+    use crate::cursor::{PassedOver, Reading, ShardStart, StreamStart};
     use crate::envelope::NoOp;
     use crate::fan_out::reader::FanOutReader;
     use crate::fan_out::recordings::{Frame, subscription};
     use crate::lease::{LeaseKey, LeaseStore, MemoryLeaseStore, SHARD_END};
     use crate::message::KinesisPosition;
+    use crate::reposition::Moved;
     use crate::stream::KinesisStream;
-    use crate::subscriber::{KinesisSubscriber, ShardReader};
+    use crate::subscriber::{KinesisSubscriber, SeekState, ShardReader};
 
     const PARENT: &str = "shardId-000000000000";
     const LISTING: &str = r#"{"Shards":[
@@ -414,5 +436,36 @@ mod tests {
         let seen = replayed(&store, 11).await;
 
         assert_eq!(seen.last().map(String::as_str), Some("child-1"), "{seen:?}");
+    }
+
+    /// A shard waiting for its parents, sought to the tip and lost before its turn, hands its
+    /// next reader the time of the seek: that one's tip is later, past what was published since.
+    #[tokio::test]
+    async fn a_hold_left_at_a_sought_tip_hands_on_the_time_of_the_seek() {
+        let config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .build();
+        let runtime = Handle::current();
+        let store = Arc::new(MemoryLeaseStore::default());
+        let core = Arc::new(Core {
+            client: RuntimeClients::homed(config, Overrides::default(), &runtime),
+            store: Arc::clone(&store) as Arc<dyn LeaseStore>,
+            owner: "instance-a".to_owned(),
+            closed: false.into(),
+            runtime,
+        });
+        let key = LeaseKey::new("orders", "s");
+        let asked = ShardStart::TipAsked(5_000);
+        let mut hold = Hold::new(vec![PARENT.to_owned()], false, false);
+        hold.sought(&Moved {
+            iterator: "at-the-tip".to_owned(),
+            start: ShardStart::Stream(StreamStart::Latest),
+            rewind: asked.clone(),
+            passed_over: PassedOver::look(store.as_ref(), &key).await,
+            done: oneshot::channel().0.into(),
+        });
+        let mut reading = Reading::default();
+        hold.leave(&SeekState::new(core), "s", &mut reading);
+        assert_eq!(reading.rewind, Some(asked));
     }
 }

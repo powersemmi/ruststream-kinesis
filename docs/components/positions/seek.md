@@ -15,9 +15,11 @@ A handler moves its running subscription through the [`SeekHandle`](api:ruststre
 Its `seek(position)` takes a [`KinesisPosition`](./index.md) and returns once the shards it moves read from there.
 The horizon, the tip and a timestamp move the shards this instance holds, including a shard whose reader is restarting.
 A restarting reader takes up the horizon or a timestamp; after a seek to the tip it goes on from the checkpoint, or without one from its last reading's place, which may deliver records again and skips none.
-Only a shard with no checkpoint whose readings at the tip have read nothing has no such place: it may open at the tip again, past what was published meanwhile.
+A reading at the tip that has read nothing has the time it was asked for, told by the service's clock: after a broken connection, a refused or failed read, an expired iterator or a lost lease, the shard opens again at that time.
+A record published a moment before it may be delivered too.
 A shard another instance has taken over and read on is not moved.
 A shard another instance held at the seek opens, once taken here, at its checkpoint, or else at the first record its last reading read, and at the position only when it has neither.
+It also opens at the horizon or a timestamp when an earlier seek had moved it here and nothing has been settled or read on since.
 Such a seek is not atomic: one shard may refuse while the others have moved, and the call returns the error.
 A sequence position moves only the shard it names, and that shard needs a live reader in this instance: a shard another instance reads, or one already finished, is refused with [`KinesisError::Read`](api:ruststream_kinesis::KinesisError::Read).
 [`Ctx<Position>`](../context/index.md) gives the delivery's own sequence position to aim with.

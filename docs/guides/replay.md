@@ -57,6 +57,7 @@ The balances live in memory, so after a restart they are built again from the wh
 [`start_at(KinesisPosition::horizon())`](../components/positions/start-at.md) opens every shard at its trim horizon, the oldest record the stream still keeps.
 It applies on every start, to the shards the subscription opens with, ahead of any stored [checkpoint](checkpoints.md).
 Without `start_at`, a shard resumes after its checkpoint and opens at its tip when it has none.
+While the service runs, a break in reading a shard that has read nothing from its tip skips nothing: the shard opens again at the time it asked for the tip.
 
 [`KinesisPosition`](../components/positions/index.md) has four positions:
 
