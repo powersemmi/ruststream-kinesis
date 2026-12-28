@@ -1062,6 +1062,51 @@ mod tests {
         assert_eq!(rebuilt(subscriber).await, ["1", "2", "3", "4"]);
     }
 
+    /// The service refuses the position on every shard, and the caller has the error. The position
+    /// is not the subscription's then: a child that opens later reads from its beginning.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_position_does_not_reach_a_child_opened_later() {
+        const SPLIT: &[Recorded] = &[
+            shard("p", &[], true, &["p1"]),
+            shard("c", &["p"], false, &["c1"]),
+        ];
+        let listings = AtomicUsize::new(0);
+        let store = Arc::new(MemoryLeaseStore::default());
+        let mut subscriber = opened(&store, move |request| {
+            let target = request.headers()["x-amz-target"]
+                .to_str()
+                .expect("a target is text");
+            if target.ends_with("ListShards") {
+                listings.fetch_add(1, Ordering::Relaxed);
+            }
+            let body = request.body().bytes().expect("a JSON request");
+            let body: Value = serde_json::from_slice(body).expect("a request is JSON");
+            if body["ShardIteratorType"] == "AT_TIMESTAMP" {
+                return json_response(400, &json!({ "__type": "InvalidArgumentException" }));
+            }
+            answer(SPLIT, None, listings.load(Ordering::Relaxed) <= 1, &request)
+        })
+        .await;
+        let refused = subscriber
+            .seeker()
+            .seek(KinesisPosition::timestamp(1_000))
+            .await;
+        assert!(
+            matches!(refused, Err(KinesisError::Read { .. })),
+            "{refused:?}"
+        );
+
+        let mut seen = Vec::new();
+        let mut stream = pin!(subscriber.stream());
+        while let Ok(Some(delivery)) = timeout(Duration::from_secs(45), stream.next()).await {
+            let delivery = delivery.expect("a delivery");
+            seen.push(String::from_utf8_lossy(delivery.payload()).into_owned());
+            delivery.ack().await.expect("the checkpoint is written");
+        }
+
+        assert_eq!(seen, ["p1", "c1"]);
+    }
+
     /// A seek handle outlives the subscription it came from. Nothing is left to move then, so no
     /// position is granted, neither while the readers are still stopping nor after they have.
     #[tokio::test(start_paused = true)]
