@@ -154,6 +154,7 @@ pub(crate) async fn read_shard(
         seeks,
         tracker: reading.watermark(),
         reading,
+        before_landing: None,
         keeper: LeaseKeeper::new(
             subscription.store.as_ref(),
             &lease,
@@ -214,6 +215,9 @@ struct ShardRead<'a> {
     seeker: KinesisSeeker,
     tracker: Arc<Watermark>,
     reading: Reading,
+    /// The reading before the first of the seeks that wait for a subscription to land them. With
+    /// none opened they moved nothing, and the shard's next reader goes on from this one.
+    before_landing: Option<Reading>,
     /// Renews the lease on its cadence, waits for room in the channel included.
     keeper: LeaseKeeper<'a>,
     /// When a reader waiting on something else asks the keeper next.
@@ -395,6 +399,7 @@ impl ShardRead<'_> {
             }
         };
         self.subscribed_at = Some(Instant::now());
+        self.before_landing = None;
         for done in landing.drain(..) {
             done.send(Ok(()));
         }
@@ -425,12 +430,14 @@ impl ShardRead<'_> {
         }
         // A sought position is a reading of its own: its first record becomes the place the
         // shard's next owner opens at.
-        self.reading = Reading {
+        let sought = Reading {
             rewind: Some(moved.rewind),
             unrecorded: true,
             passed_over: Some(moved.passed_over),
             missed: None,
         };
+        let before = mem::replace(&mut self.reading, sought);
+        self.before_landing.get_or_insert(before);
         self.tracker = self.reading.watermark();
         landing.push(moved.done);
         moved.start
@@ -775,6 +782,7 @@ impl ShardRead<'_> {
 
     /// Hands the shard back as `stop` requires, and says where its next reader opens.
     async fn stopped(self, stop: Stop) -> Option<Reading> {
+        let reading = self.before_landing.unwrap_or(self.reading);
         let (store, owner) = (&self.subscription.store, &self.subscription.owner);
         match stop {
             Stop::Closed | Stop::Gone => {
@@ -785,9 +793,9 @@ impl ShardRead<'_> {
                 let _ = store.release(self.lease, owner).await;
                 // Its next reader would otherwise open at the tip and skip what this one read and
                 // left unsettled.
-                Some(self.reading)
+                Some(reading)
             }
-            Stop::Fenced => Some(self.reading),
+            Stop::Fenced => Some(reading),
             Stop::Finished => None,
         }
     }
@@ -1174,7 +1182,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_reader_after_one_that_gave_up_keeps_the_position() {
         let store = run_before().await;
-        let mut responses = vec![granted()];
+        // The seek lands, and the subscription ends before it brings a record.
+        let mut responses = vec![granted(), subscription(&[])];
         responses.extend((0..=MAX_FAILURES).map(|_| refused("InternalFailureException")));
         let mut first = Reader::over(Arc::clone(&store), None, None, responses, 8).await;
         seek_to_horizon(&first);
@@ -1541,6 +1550,31 @@ mod tests {
             );
             reader.finished().await;
         }
+    }
+
+    /// The caller was told the seek failed, so the shard's next reader goes on where this one was,
+    /// not at the position: at the tip it would skip what is still to be read.
+    #[tokio::test(start_paused = true)]
+    async fn the_reader_after_a_seek_that_never_landed_goes_on_from_the_checkpoint() {
+        let store = Arc::new(Counted::default());
+        let mut responses = vec![
+            subscription(&[Frame::Event(&[("101", "a")], Some("101"))]),
+            granted(),
+        ];
+        responses.extend((0..=MAX_FAILURES).map(|_| refused("InternalFailureException")));
+        let mut first = Reader::over(Arc::clone(&store), None, None, responses, 8).await;
+        assert_eq!(first.ack_next().await, b"a");
+        let (done, landed) = oneshot::channel();
+        let sent = first.seeks.send(ShardSeek {
+            start: ShardStart::Stream(StreamStart::Latest),
+            done: done.into(),
+        });
+        assert!(sent.is_ok(), "the reader takes seeks");
+        let answer = landed.await.expect("the seek is answered");
+        assert!(matches!(answer, Err(KinesisError::Read { .. })));
+        let left = first.finished().await;
+
+        assert_eq!(goes_on_at(store, left).await, ["AFTER_SEQUENCE_NUMBER 101"]);
     }
 
     /// A seek granted while the last report waits for room has no reader left to land it.
