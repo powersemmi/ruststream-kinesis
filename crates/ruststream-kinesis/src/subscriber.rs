@@ -143,11 +143,11 @@ pub(crate) struct SeekState {
     /// The delivery generation of every shard read here. The shard's readers share it one after
     /// another, so a seek also makes stale what a reader that gave up had queued or handed out.
     gates: Mutex<HashMap<String, Arc<AtomicU64>>>,
-    /// The stream-wide position a seek installed, if any. A seek moves the readers that are live
-    /// when it lands; a reader that starts later opens here only when its shard has neither a
+    /// The stream-wide positions sought. A seek moves the readers that are live when it lands; a
+    /// reader that starts later opens at the last position only when its shard has neither a
     /// checkpoint nor a recorded opening, so a shard taken over mid-run resumes where its previous
     /// owner stopped.
-    start: Mutex<Option<StreamStart>>,
+    positions: Mutex<Positions>,
     /// Set once the subscription's stream is polled: every start position has been sought by now.
     polled: watch::Sender<bool>,
     /// Set once the coordinator has decided what a start position in history reaches, which ends
@@ -168,14 +168,9 @@ pub(crate) struct SeekState {
     tipped: Mutex<HashMap<String, u64>>,
     /// The service's clock, as the shard listings tell it.
     clock: Arc<ServerClock>,
-    /// When the tip of the stream was last asked for: at the subscription's opening, then by
-    /// each seek to the tip.
-    tip_asked: Mutex<Asked>,
-    /// How many positions of the whole stream were sought. Counted under the lock of `shards`, as
-    /// `away` is filled, so a seek either finds a shard there or counts as made while it was away.
-    seeks: AtomicU64,
-    /// The shards another instance holds, each with how many seeks had been made when it was first
-    /// seen to, and its lease row then.
+    /// The shards another instance holds, each with the seek that was the last one when it was
+    /// first seen to, and its lease row then. Filled under the lock of `shards`, as a seek is
+    /// installed, so a seek either finds a shard there or counts as made while it was away.
     away: Mutex<HashMap<String, (u64, LeaseState)>>,
     /// Told of every shard read to its end, which is what a waiting child waits for.
     ends: watch::Sender<()>,
@@ -183,10 +178,43 @@ pub(crate) struct SeekState {
 
 pub(crate) type SeekBus = Arc<SeekState>;
 
-/// The subscription's position, and when the tip was asked for, before a seek replaced them.
-struct Installed {
+/// The stream-wide positions of a subscription: the last one granted, or none yet, and after it
+/// those whose seeks the shards have still to answer. The last of all is the subscription's.
+///
+/// Seeks overlap and are answered in any order, so a refused one takes out its own entry and
+/// leaves the others as they are.
+struct Positions {
+    /// Never empty: the first is never withdrawn.
+    sought: Vec<Position>,
+    /// The number the next seek gets.
+    next: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Position {
+    /// Which seek it is, counted from one; zero is the subscription's opening.
+    seek: u64,
     start: Option<StreamStart>,
+    /// When the tip of the stream was last asked for: at the subscription's opening, then by
+    /// each seek to the tip.
     tip_asked: Asked,
+}
+
+impl Positions {
+    fn new() -> Self {
+        Self {
+            sought: vec![Position {
+                seek: 0,
+                start: None,
+                tip_asked: Asked::Here(Instant::now()),
+            }],
+            next: 1,
+        }
+    }
+
+    fn last(&self) -> Position {
+        *self.sought.last().expect("the first position stays")
+    }
 }
 
 /// When the tip was asked for.
@@ -208,7 +236,7 @@ impl SeekState {
             dropped: AtomicBool::new(false),
             shards: Mutex::default(),
             gates: Mutex::default(),
-            start: Mutex::default(),
+            positions: Mutex::new(Positions::new()),
             polled: watch::Sender::new(false),
             released: watch::Sender::new(false),
             replaying: Mutex::default(),
@@ -217,8 +245,6 @@ impl SeekState {
             unopened: Mutex::default(),
             tipped: Mutex::default(),
             clock: Arc::default(),
-            tip_asked: Mutex::new(Asked::Here(Instant::now())),
-            seeks: AtomicU64::new(0),
             away: Mutex::default(),
             ends: watch::Sender::new(()),
         }
@@ -254,37 +280,51 @@ impl SeekState {
         self.lock_shards().get(shard).cloned().flatten()
     }
 
-    /// Makes `start` the subscription's position, and returns what a refusal puts back.
-    fn install(&self, start: StreamStart) -> Installed {
-        let before = Installed {
-            start: Self::lock(&self.start).replace(start),
-            tip_asked: *Self::lock(&self.tip_asked),
+    /// Makes `start` the subscription's position, and returns the number of its seek.
+    fn install(&self, start: StreamStart) -> u64 {
+        let mut positions = Self::lock(&self.positions);
+        let seek = positions.next;
+        positions.next += 1;
+        let tip_asked = if start == StreamStart::Latest {
+            Asked::Here(Instant::now())
+        } else {
+            positions.last().tip_asked
         };
-        if start == StreamStart::Latest {
-            *Self::lock(&self.tip_asked) = Asked::Here(Instant::now());
-            self.fix_tip_asked();
-        }
-        before
+        positions.sought.push(Position {
+            seek,
+            start: Some(start),
+            tip_asked,
+        });
+        drop(positions);
+        self.fix_tip_asked();
+        seek
     }
 
-    /// Puts back what the refused position `start` replaced, unless a later seek has replaced it.
-    fn withdraw(&self, start: StreamStart, before: &Installed) {
-        let mut installed = Self::lock(&self.start);
-        if *installed == Some(start) {
-            *installed = before.start;
-            drop(installed);
-            // A later seek to the tip that lands in between is dated too early, which skips nothing.
-            *Self::lock(&self.tip_asked) = before.tip_asked;
+    /// The position of `seek` stands: no later refusal goes back past it.
+    fn grant(&self, seek: u64) {
+        let mut positions = Self::lock(&self.positions);
+        if let Some(at) = positions
+            .sought
+            .iter()
+            .position(|sought| sought.seek == seek)
+        {
+            positions.sought.drain(..at);
         }
+    }
+
+    /// Takes the refused position of `seek` back. A seek made meanwhile keeps its own.
+    fn withdraw(&self, seek: u64) {
+        Self::lock(&self.positions)
+            .sought
+            .retain(|sought| sought.seek != seek);
     }
 
     /// The lease row of `shard` as first seen under another instance, if a position of the whole
-    /// stream was sought while that one held it. This instance has taken the shard again.
+    /// stream was sought while that one held it, and not refused. This instance has taken the
+    /// shard again.
     fn take_sought_away(&self, shard: &str) -> Option<LeaseState> {
-        Self::lock(&self.away)
-            .remove(shard)
-            .filter(|(seeks, _)| *seeks != self.seeks.load(Ordering::Acquire))
-            .map(|(_, row)| row)
+        let (seek, row) = Self::lock(&self.away).remove(shard)?;
+        (Self::lock(&self.positions).last().seek > seek).then_some(row)
     }
 
     /// The service's clock, which dates every read from the tip.
@@ -294,7 +334,7 @@ impl SeekState {
 
     /// The service's time when the tip of the stream was last asked for.
     fn tip_asked(&self) -> u64 {
-        let asked = *Self::lock(&self.tip_asked);
+        let asked = Self::lock(&self.positions).last().tip_asked;
         match asked {
             Asked::Here(then) => self.clock.at(then),
             Asked::Told(millis) => millis,
@@ -305,16 +345,18 @@ impl SeekState {
     /// a later answer it would come out too late by whatever this machine slept in between, as its
     /// monotonic clock stands still then.
     fn fix_tip_asked(&self) {
-        let mut asked = Self::lock(&self.tip_asked);
-        if let Asked::Here(then) = *asked
-            && self.clock.is_told()
-        {
-            *asked = Asked::Told(self.clock.at(then));
+        if !self.clock.is_told() {
+            return;
+        }
+        for position in &mut Self::lock(&self.positions).sought {
+            if let Asked::Here(then) = position.tip_asked {
+                position.tip_asked = Asked::Told(self.clock.at(then));
+            }
         }
     }
 
     pub(crate) fn installed(&self) -> Option<StreamStart> {
-        *self.start.lock().expect("seek state mutex poisoned")
+        Self::lock(&self.positions).last().start
     }
 
     /// Marks the subscription polled.
@@ -421,10 +463,10 @@ impl SeekState {
     fn held_elsewhere(&self, shard: &str, row: LeaseState) {
         {
             let mut shards = self.lock_shards();
-            let seeks = self.seeks.load(Ordering::Acquire);
+            let seek = Self::lock(&self.positions).last().seek;
             Self::lock(&self.away)
                 .entry(shard.to_owned())
-                .or_insert_with(|| (seeks, row.clone()));
+                .or_insert_with(|| (seek, row.clone()));
             shards.remove(shard);
         }
         if let Some(seen) = self.lock_unopened().get_mut(shard) {
@@ -893,17 +935,17 @@ impl ShardSeeker {
     /// Repositions the shards this instance holds; a shard taken later with no place of its own
     /// in the lease table opens here too.
     async fn seek_stream(&self, start: StreamStart) -> Result<(), KinesisError> {
-        // Installed before the broadcast, so a reader the coordinator starts while the seek is
-        // under way, on a shard with no checkpoint, opens at the position instead of at the tip.
-        let before = self.bus.install(start);
         let asked = self.bus.clock.now();
         // A block, so the guard is gone before the answers are awaited.
-        let waits = {
+        let (sought, waits) = {
             let mut waits = Vec::new();
             // Held over the whole broadcast: a shard between two readers is left the position before
             // its next reader can register and ask for it.
             let shards = self.bus.lock_shards();
-            self.bus.seeks.fetch_add(1, Ordering::Release);
+            // Installed before the broadcast, so a reader the coordinator starts while the seek is
+            // under way, on a shard with no checkpoint, opens at the position instead of at the
+            // tip.
+            let sought = self.bus.install(start);
             for (shard, handle) in shards.iter() {
                 let (done, wait) = oneshot::channel();
                 let seek = ShardSeek {
@@ -925,7 +967,7 @@ impl ShardSeeker {
                 waits.push(wait);
             }
             drop(shards);
-            waits
+            (sought, waits)
         };
         // An unanswered seek has left its position to the shard's next reader.
         let answers = join_all(
@@ -937,7 +979,9 @@ impl ShardSeeker {
         // Refused by every shard, it moved nothing, and a shard opened later must not open there:
         // it would skip what the caller was told is still being read.
         if !answers.is_empty() && answers.iter().all(Result::is_err) {
-            self.bus.withdraw(start, &before);
+            self.bus.withdraw(sought);
+        } else {
+            self.bus.grant(sought);
         }
         answers.into_iter().collect()
     }
@@ -2211,5 +2255,75 @@ mod tests {
 
         assert!(bus.take_owed("restarting", &LeaseState::default()));
         assert!(!bus.take_owed("ended", &LeaseState::default()));
+    }
+
+    /// A seek of the whole stream over the one live shard, left waiting for `answer`.
+    struct Pending {
+        seek: JoinHandle<Result<(), KinesisError>>,
+        answer: Answer,
+    }
+
+    impl Pending {
+        async fn new(
+            bus: &SeekBus,
+            reader: &mut mpsc::UnboundedReceiver<ShardSeek>,
+            to: KinesisPosition,
+        ) -> Self {
+            let seeker = ShardSeeker {
+                bus: Arc::clone(bus),
+            };
+            let seek = tokio::spawn(async move { seeker.seek(to).await });
+            let answer = reader.recv().await.expect("the seek is sent").done;
+            Self { seek, answer }
+        }
+
+        async fn refused(self) {
+            self.answer.send(Err(KinesisError::NotConnected));
+            let answer = self.seek.await.expect("the seek ends");
+            assert!(answer.is_err(), "the seek is refused");
+        }
+
+        async fn granted(self) {
+            self.answer.send(Ok(()));
+            let answer = self.seek.await.expect("the seek ends");
+            answer.expect("the seek is granted");
+        }
+    }
+
+    /// Handlers on several workers seek at the same time, and the service refuses some of them.
+    /// Only the granted seeks leave a position, whatever order the answers come in.
+    #[tokio::test]
+    async fn a_refused_seek_takes_back_its_own_position_and_no_other() {
+        let bus = bus();
+        let (surface, mut reader) = mpsc::unbounded_channel();
+        bus.register("s".to_owned(), surface);
+        let horizon = KinesisPosition::Horizon;
+
+        let first = Pending::new(&bus, &mut reader, KinesisPosition::Timestamp(1_000)).await;
+        let second = Pending::new(&bus, &mut reader, KinesisPosition::Latest).await;
+        first.refused().await;
+        second.refused().await;
+        assert_eq!(bus.installed(), None, "both were refused");
+
+        let first = Pending::new(&bus, &mut reader, horizon.clone()).await;
+        let second = Pending::new(&bus, &mut reader, horizon).await;
+        second.granted().await;
+        first.refused().await;
+        assert_eq!(bus.installed(), Some(StreamStart::Horizon));
+    }
+
+    /// A refused seek made while another instance held the shard leaves this instance's reading of
+    /// it alone: taken again, the shard goes on from the record it had been sought to.
+    #[tokio::test]
+    async fn a_refused_seek_does_not_count_for_a_shard_held_elsewhere() {
+        let bus = bus();
+        let (surface, mut reader) = mpsc::unbounded_channel();
+        bus.register("s".to_owned(), surface);
+        bus.held_elsewhere("away", LeaseState::default());
+
+        let seek = Pending::new(&bus, &mut reader, KinesisPosition::Horizon).await;
+        seek.refused().await;
+
+        assert!(bus.take_sought_away("away").is_none());
     }
 }
