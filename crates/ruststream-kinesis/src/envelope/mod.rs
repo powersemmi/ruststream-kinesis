@@ -26,7 +26,10 @@ use std::ops::Range;
 use ruststream::codec::CodecError;
 use ruststream::{BytesMut, HeaderMap};
 
+mod framing;
+
 pub use framed::{FrameCodec, Framed};
+pub(crate) use framing::{Framing, dispatch};
 pub use noop::NoOp;
 pub use rsk::Rsk;
 
@@ -185,6 +188,11 @@ pub trait Envelope: Clone + Send + Sync + 'static {
     /// of its own, reported by the generated `AsyncAPI` document. `None` when the data is the
     /// payload, in the payload's own media type.
     const CONTENT_TYPE: Option<&'static str> = None;
+
+    /// Whether this layout carries headers. An envelope of a service whose record has no room for
+    /// them sets this to `false`: a retry copy, a dead letter and a publish layer through it then
+    /// behave as through [`NoOp`], and a subscription reading it counts no attempts from a header.
+    const CARRIES_HEADERS: bool = true;
 
     /// Writes a record's data from the headers and the payload of a publish.
     ///

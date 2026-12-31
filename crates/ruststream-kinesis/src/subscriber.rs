@@ -1063,6 +1063,7 @@ impl<Env: Envelope> Subscriber for KinesisSubscriber<Env> {
     type Error = KinesisError;
 
     const DELIVERS_BATCHES: bool = true;
+    const READS_HEADERS: bool = Env::CARRIES_HEADERS;
 
     fn stream(
         &mut self,

@@ -14,6 +14,7 @@ mod harness_kinesis;
 mod in_process_kinesis;
 mod integration_kinesis;
 mod leases_kinesis;
+mod noop;
 mod positions_kinesis;
 mod prelude_kinesis;
 mod runtimes_kinesis;

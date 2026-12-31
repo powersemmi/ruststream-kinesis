@@ -22,7 +22,7 @@ use ruststream::{
 use serde::Serialize;
 
 use crate::broker::{ConnectedKinesisBroker, Link};
-use crate::envelope::{ChooseEnvelope, Envelope, Inherit};
+use crate::envelope::{ChooseEnvelope, Envelope, Framing, Inherit};
 use crate::error::{KinesisError, sdk_err};
 use crate::sealed::EnvelopedSource;
 use crate::stream::KinesisStream;
@@ -417,10 +417,15 @@ impl<Env: Envelope> ConnectedKinesisBroker<Env> {
         } = descriptor;
         let envelope = envelope.choose(&self.envelope);
         let claim = self.streams.claim(&stream)?;
+        let framing = Framing::of::<Env, _>(&envelope);
         let core = match &self.link {
             Link::Aws(core) => core,
             #[cfg(feature = "testing")]
-            Link::InProcess(bus) => return bus.subscribe(&polling, claim, envelope),
+            Link::InProcess(bus) => {
+                let subscriber = bus.subscribe(&polling, claim, envelope)?;
+                self.envelopes.record(&stream, framing);
+                return Ok(subscriber);
+            }
         };
         core.ensure_open()?;
         if let Some(shards) = polling.create_value() {
@@ -444,7 +449,9 @@ impl<Env: Envelope> ConnectedKinesisBroker<Env> {
         // A client of the subscription's own, so the shared HTTP/2 connection window of the
         // broker's client is not held up by a subscription whose handler is slow.
         let reader = ShardReader::FanOut(FanOutReader::new(core.client.detached(), consumer_arn));
-        Ok(KinesisSubscriber::open_with(core, polling, claim, envelope, reader).await)
+        let subscriber = KinesisSubscriber::open_with(core, polling, claim, envelope, reader).await;
+        self.envelopes.record(&stream, framing);
+        Ok(subscriber)
     }
 }
 

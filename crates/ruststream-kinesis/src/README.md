@@ -116,6 +116,7 @@ item's own documentation keeps the detail.
   every delivery.
 - [Envelope][c-envelope]: how headers travel inside a record: [`Rsk`], [`Framed`], [`NoOp`] or
   an [`Envelope`] of the service's own, chosen on the broker, the subscription or the policy.
+- [Without headers][c-noop]: what [`NoOp`] changes for a retry, a cap, a dead letter and a reply.
 
 ## Positions
 
@@ -191,6 +192,7 @@ mode `TestApp::start` connects the broker through. The codecs are the core's: a 
 [c-batch-context]: https://powersemmi.github.io/ruststream-kinesis/latest/components/context/batch-context/
 [c-headers]: https://powersemmi.github.io/ruststream-kinesis/latest/components/context/headers/
 [c-envelope]: https://powersemmi.github.io/ruststream-kinesis/latest/components/context/envelope/
+[c-noop]: https://powersemmi.github.io/ruststream-kinesis/latest/components/context/without-headers/
 [c-positions]: https://powersemmi.github.io/ruststream-kinesis/latest/components/positions/
 [c-start-at]: https://powersemmi.github.io/ruststream-kinesis/latest/components/positions/start-at/
 [c-seek]: https://powersemmi.github.io/ruststream-kinesis/latest/components/positions/seek/

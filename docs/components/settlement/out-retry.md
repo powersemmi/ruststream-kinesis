@@ -15,7 +15,7 @@ A Kinesis registration publishes its [retry copies](./retry-after.md) without it
 `out_retry` names the policy for that position, and the chain after it takes the position's steps: `.transform(..)` and `.codec(..)`.
 A transform on the retry position reads the delivery it answers, through a [`PublishContext`](api:ruststream::runtime::PublishContext), and runs on every copy.
 The copy carries the record's own bytes, so a codec named there encodes nothing.
-The copy keeps the record's partition key and lands on that key's shard.
+The copy keeps the record's partition key and lands on that key's shard, except on a stream [without headers](../context/without-headers.md).
 
 ## Example
 

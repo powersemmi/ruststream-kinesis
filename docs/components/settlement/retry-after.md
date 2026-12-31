@@ -16,6 +16,7 @@ It settles the delivery, waits out the delay and publishes a copy of the record,
 The descriptor reports that stream as the address of its copies, so the registration needs no publisher of its own.
 The copy carries [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER) incremented, and the handler reads it like any other header.
 The copy keeps the record's partition key, so it lands on the shard of that key.
+A stream [without headers](../context/without-headers.md) is the exception.
 It is a new record at the tip of that shard, so it loses its place among the records it was published with.
 Every consumer of the stream reads the copy, since it is an ordinary record of the stream.
 The copy waits in the service's memory, so it is at-most-once over the delay: a process that exits before the timer fires loses it.

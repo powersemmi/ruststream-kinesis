@@ -23,7 +23,7 @@ The sequence number and the shard name the same record that the [`Position`](./i
 
 The partition key under `partition-key` is the key the core's `IncomingMessage::partition_key` reports.
 So `workers(n, by_key)` runs the records of one key one after another on one lane, in the order the shard holds them, while records of other keys run beside them.
-A [retry copy](../settlement/retry-after.md) carries the delivery's headers, so it keeps the record's partition key.
+A [retry copy](../settlement/retry-after.md) carries the delivery's headers, so it keeps the record's partition key, except on a stream [without headers](without-headers.md).
 
 ## Example
 
