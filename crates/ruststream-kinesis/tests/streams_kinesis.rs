@@ -9,6 +9,8 @@
 //! Start one with `just brokers-up`, then:
 //! `KINESIS_TEST_ENDPOINT=http://127.0.0.1:4566 cargo test --all-features -- --test-threads=1`.
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishExt;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +21,7 @@ use aws_sdk_kinesis::types::Shard;
 use futures::StreamExt;
 
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, StartAt,
-    Subscriber, SubscriptionSource,
+    Broker, ConnectedBroker, IncomingMessage, Settle, StartAt, Subscriber, SubscriptionSource,
 };
 use ruststream_kinesis::{
     ConnectedKinesisBroker, KinesisBroker, KinesisMessage, KinesisPosition, KinesisStream,
@@ -91,7 +92,9 @@ async fn from_horizon(connected: &ConnectedKinesisBroker, stream: &str) -> Kines
 async fn publish(connected: &ConnectedKinesisBroker, stream: &str, payload: &str) {
     connected
         .publisher()
-        .publish(OutgoingMessage::new(stream, payload.as_bytes()), None)
+        .message(&raw(payload))
+        .to(stream)
+        .publish()
         .await
         .expect("publish succeeds");
 }

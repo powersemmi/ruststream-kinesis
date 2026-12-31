@@ -16,8 +16,8 @@ use aws_sdk_kinesis::primitives::Blob;
 use ruststream::asyncapi::{Binding, Bindings};
 use ruststream::runtime::{MapPublisher, PublishBuilder, PublishSink};
 use ruststream::{
-    HeaderMap, OutgoingFor, PairError, PublishMessageError, PublishOutcome, PublishPolicy,
-    Publisher, Take,
+    FromFramework, HeaderMap, OutgoingFor, PairError, PublishMessageError, PublishOutcome,
+    PublishPolicy, Publisher, Take,
 };
 #[cfg(feature = "asyncapi")]
 use serde::Serialize;
@@ -224,10 +224,11 @@ impl<Env: Envelope> Publisher for KinesisPublisher<Env> {
     /// A publish refused before the record is built (no connection yet, or one already shut
     /// down) hands the message back. Once the envelope has sealed the buffer into the record's
     /// data, the client owns it, so a refusal from the envelope or the service carries none.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingFor<'msg, Take>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, KinesisError, Take> {
         let core = match self.link() {
             Ok(Link::Aws(core)) => core,
@@ -707,9 +708,10 @@ where
 
 #[cfg(all(test, feature = "testing"))]
 mod tests {
-    use ruststream::runtime::PublishExt;
+    use crate::raw_message::raw;
+    use ruststream::runtime::{PublishError, PublishExt};
     use ruststream::testing::{InProcess, TestableBroker};
-    use ruststream::{HeaderMap, Outgoing, OutgoingMessage, Serialized};
+    use ruststream::{HeaderMap, Outgoing, Serialized};
 
     use super::*;
     use crate::{KinesisBroker, NoOp};
@@ -805,10 +807,10 @@ mod tests {
         headers.insert(PARTITION_KEY_HEADER, "by-hand");
         broker
             .publisher()
-            .publish(
-                OutgoingMessage::new("jobs", b"payload").with_headers(headers),
-                None,
-            )
+            .message(&raw(b"payload"))
+            .to("jobs")
+            .with_headers(headers)
+            .publish()
             .await
             .expect("the publish succeeds");
 
@@ -895,13 +897,13 @@ mod tests {
 
         let refused = broker
             .publisher()
-            .publish(
-                OutgoingMessage::new("jobs", b"payload").with_headers(headers),
-                None,
-            )
+            .message(&raw(b"payload"))
+            .to("jobs")
+            .with_headers(headers)
+            .publish()
             .await;
 
-        let Err(err) = refused else {
+        let Err(PublishError::Publish { source: err, .. }) = refused else {
             panic!("a header the envelope has no place for was published");
         };
         assert_eq!(

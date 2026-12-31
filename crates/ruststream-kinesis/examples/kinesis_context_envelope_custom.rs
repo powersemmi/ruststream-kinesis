@@ -104,8 +104,9 @@ struct Order {
 mod tests {
     use std::error::Error;
 
+    use ruststream::HeaderMap;
+    use ruststream::runtime::PublishExt;
     use ruststream::testing::{InProcess, TestApp};
-    use ruststream::{HeaderMap, OutgoingMessage, Publisher};
     use ruststream_kinesis::prelude::*;
 
     use super::{Order, TenantLine, app};
@@ -164,8 +165,11 @@ mod tests {
             if let Some(tenant) = tenant {
                 headers.insert("tenant", tenant);
             }
-            let message = OutgoingMessage::new("orders", payload).with_headers(headers);
-            let sent = publisher.publish(message, None).await;
+            let sent = publisher
+                .message(&Legacy(payload.to_vec()))
+                .with_headers(headers)
+                .publish()
+                .await;
             assert_eq!(
                 sent.is_ok(),
                 accepted,

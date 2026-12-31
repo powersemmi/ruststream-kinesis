@@ -10,6 +10,8 @@
 // A test drives the app on its own task; the app's cold path carries no `Send`.
 #![allow(clippy::future_not_send)]
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishExt;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,8 +20,7 @@ use aws_config::{BehaviorVersion, Region};
 use futures::StreamExt;
 use ruststream::testing::{InProcess, TestApp, TestError};
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, StartAt,
-    Subscriber, SubscriptionSource,
+    Broker, ConnectedBroker, IncomingMessage, Settle, StartAt, Subscriber, SubscriptionSource,
 };
 use ruststream_kinesis::prelude::*;
 use ruststream_kinesis::{
@@ -251,7 +252,9 @@ async fn open(
 async fn publish(connected: &ConnectedKinesisBroker, stream: &str, payload: &str) {
     connected
         .publisher()
-        .publish(OutgoingMessage::new(stream, payload.as_bytes()), None)
+        .message(&raw(payload))
+        .to(stream)
+        .publish()
         .await
         .expect("the publish succeeds");
 }

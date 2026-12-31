@@ -1,6 +1,8 @@
 //! The integration suite, one test binary: each file under `tests/` is a module of it.
 
 mod live;
+#[path = "../src/raw_message.rs"]
+mod raw_message;
 
 mod asyncapi_kinesis;
 mod conformance_kinesis;

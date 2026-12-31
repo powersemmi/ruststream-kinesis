@@ -96,13 +96,12 @@ use aws_sdk_kinesis::types::{
     SubscribeToShardEventStream,
 };
 use futures::StreamExt as _;
-use ruststream::runtime::RunningApp;
+use ruststream::runtime::{MessageWire, PublishExt as _, RunningApp, SerializedWire};
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, StartAt,
-    Subscriber, SubscriptionSource,
+    Broker, ConnectedBroker, IncomingMessage, Settle, StartAt, Subscriber, SubscriptionSource,
 };
 use ruststream_kinesis::prelude::*;
-use ruststream_kinesis::{DynamoLeaseStore, KinesisPublishOptions, KinesisPublisher, LeaseStore};
+use ruststream_kinesis::{DynamoLeaseStore, KinesisPublisher, LeaseStore};
 use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
@@ -517,11 +516,27 @@ async fn round_trip(config: &SdkConfig, stream: &str) -> (Duration, usize) {
 /// A record is one `PutRecord` either way, because that is what the crate's publisher issues; a
 /// raw half batching five hundred records into one call would be measured against a different
 /// protocol, not against a different publisher.
+/// A body that is already bytes: the publisher writes it as it is.
+#[derive(Outgoing)]
+struct Body<'a>(&'a [u8]);
+
+impl Serialized for Body<'_> {
+    type Error = Infallible;
+
+    fn wire_bytes(&self, _buf: &mut EncodeBuf) -> Result<WireBytes<'_>, Infallible> {
+        Ok(WireBytes::Own(self.0))
+    }
+}
+
+impl MessageWire for Body<'_> {
+    type Wire = SerializedWire;
+}
+
 #[derive(Clone)]
 enum Ingress {
     /// `PutRecord` on the client, with the partition key on the request.
     Raw(KinesisClient),
-    /// [`KinesisPublisher::publish`], with the partition key in its options. A body with no
+    /// The crate's publisher, with the partition key named at the call. A body with no
     /// headers is written to the record as it is, so both halves put the same bytes on the wire.
     Adapter(KinesisPublisher),
 }
@@ -541,12 +556,10 @@ impl Ingress {
                     .map(|_| ())
                     .map_err(|err| err.to_string()),
                 Self::Adapter(publisher) => publisher
-                    .publish(
-                        OutgoingMessage::new(stream, body),
-                        Some(&KinesisPublishOptions {
-                            partition_key: Some(PARTITION_KEY.to_owned()),
-                        }),
-                    )
+                    .message(&Body(body))
+                    .to(stream)
+                    .partition_key(PARTITION_KEY)
+                    .publish()
                     .await
                     .map_err(|err| err.to_string()),
             };

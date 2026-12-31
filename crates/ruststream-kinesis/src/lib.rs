@@ -19,6 +19,8 @@ mod lease;
 mod message;
 pub mod prelude;
 mod publisher;
+#[cfg(test)]
+mod raw_message;
 mod renewal;
 mod replay;
 mod reposition;
