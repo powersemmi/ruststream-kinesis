@@ -10,6 +10,8 @@
 //! Start one with `just brokers-up`, then:
 //! `KINESIS_TEST_ENDPOINT=http://127.0.0.1:4566 cargo test --all-features -- --test-threads=1`.
 
+use crate::Raw;
+use ruststream::runtime::PublishExt;
 use std::pin::pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,8 +21,8 @@ use aws_sdk_kinesis::types::ShardIteratorType;
 use futures::StreamExt;
 
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Seekable, Seeker, Settle,
-    StartAt, Subscriber, SubscriptionSource,
+    Broker, ConnectedBroker, IncomingMessage, Seekable, Seeker, Settle, StartAt, Subscriber,
+    SubscriptionSource,
 };
 use ruststream_kinesis::{
     ConnectedKinesisBroker, KinesisBroker, KinesisError, KinesisPosition, KinesisStream,
@@ -183,7 +185,9 @@ async fn the_trim_horizon_replays_a_backlog_the_subscription_never_saw() {
     let publisher = connected.publisher();
     for payload in [b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
         publisher
-            .publish(OutgoingMessage::new(&stream_name, payload), None)
+            .message(&Raw(payload.to_vec()))
+            .to(&stream_name)
+            .publish()
             .await
             .expect("publish succeeds");
     }
@@ -229,10 +233,9 @@ async fn the_tip_skips_the_backlog_and_takes_only_what_follows() {
     let connected = connect(&endpoint).await;
     let publisher = connected.publisher();
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"backlog".as_slice()),
-            None,
-        )
+        .message(&Raw(b"backlog".to_vec()))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
 
@@ -250,10 +253,9 @@ async fn the_tip_skips_the_backlog_and_takes_only_what_follows() {
     }
 
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"fresh".as_slice()),
-            None,
-        )
+        .message(&Raw(b"fresh".to_vec()))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
     let message = tokio::time::timeout(RECV_TIMEOUT, stream.next())
@@ -288,19 +290,17 @@ async fn a_timestamp_opens_the_subscription_at_the_instant_it_names() {
     let connected = connect(&endpoint).await;
     let publisher = connected.publisher();
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"earlier".as_slice()),
-            None,
-        )
+        .message(&Raw(b"earlier".to_vec()))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
     let first = arrival_millis(&client, &stream_name, 1).await;
     past_the_second_of(first[0]).await;
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"later".as_slice()),
-            None,
-        )
+        .message(&Raw(b"later".to_vec()))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
     let stamps = arrival_millis(&client, &stream_name, 2).await;
@@ -350,10 +350,9 @@ async fn a_position_on_a_shard_this_instance_does_not_own_is_refused() {
     let connected = connect(&endpoint).await;
     let publisher = connected.publisher();
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"first".as_slice()),
-            None,
-        )
+        .message(&Raw(b"first".to_vec()))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
 
@@ -386,10 +385,9 @@ async fn a_position_on_a_shard_this_instance_does_not_own_is_refused() {
     );
 
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"second".as_slice()),
-            None,
-        )
+        .message(&Raw(b"second".to_vec()))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
     let after = tokio::time::timeout(RECV_TIMEOUT, stream.next())
