@@ -103,5 +103,5 @@ The shard is read again from the record when its lease is next taken.
 ## Testing the delay
 
 The tests in the example file run the app in process with a paused clock, so `tb.advance(BACKOFF)` lets the 30 seconds pass at once.
-`TestApp::with_state` starts the app with a stand-in processor that is busy or silent.
+`TestApp::start(service(clients))` starts the service with a stand-in processor that is busy or silent.
 [Testing a Kinesis service](testing.md) covers the harness.

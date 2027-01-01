@@ -9,14 +9,15 @@
 
 #![cfg(feature = "testing")]
 
+use crate::Raw;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use ruststream::runtime::PublishExt;
+use ruststream::runtime::{PublishError, PublishExt};
 use ruststream::testing::{InProcess, TestableBroker};
 use ruststream::{
-    AckError, Bytes, BytesMut, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage,
-    Publisher, Seekable, Seeker, Settle, Subscriber,
+    AckError, Bytes, ConnectedBroker, HeaderMap, IncomingMessage, Seekable, Seeker, Settle,
+    Subscriber,
 };
 use ruststream_kinesis::{
     ConnectedKinesisBroker, KinesisBroker, KinesisError, KinesisMessage, KinesisPosition,
@@ -47,10 +48,9 @@ async fn subscribe(broker: &ConnectedKinesisBroker, stream: &str) -> KinesisSubs
 async fn publish(broker: &ConnectedKinesisBroker, stream: &str, payload: &'static [u8]) {
     broker
         .publisher()
-        .publish(
-            OutgoingMessage::produced(stream, BytesMut::from(payload)),
-            None,
-        )
+        .message(&Raw(payload.to_vec()))
+        .to(stream)
+        .publish()
         .await
         .expect("the publish succeeds");
 }
@@ -95,14 +95,19 @@ async fn a_stream_name_the_service_refuses_is_refused() {
     let too_long = "s".repeat(129);
     let refused = broker
         .publisher()
-        .publish(
-            OutgoingMessage::produced(&too_long, BytesMut::from(&b"x"[..])),
-            None,
-        )
+        .message(&Raw(b"x".to_vec()))
+        .to(&too_long)
+        .publish()
         .await
         .expect_err("a stream name is at most 128 characters");
     assert!(
-        matches!(refused.error(), KinesisError::Publish { .. }),
+        matches!(
+            refused,
+            PublishError::Publish {
+                source: KinesisError::Publish { .. },
+                ..
+            }
+        ),
         "got {refused}"
     );
 }
@@ -126,43 +131,49 @@ async fn a_record_the_service_refuses_is_refused() {
     let mut empty_key = HeaderMap::new();
     empty_key.insert(PARTITION_KEY_HEADER, "");
     let refused = publisher
-        .publish(
-            OutgoingMessage::produced("orders", BytesMut::from(&b"x"[..])).with_headers(empty_key),
-            None,
-        )
+        .message(&Raw(b"x".to_vec()))
+        .to("orders")
+        .with_headers(empty_key)
+        .publish()
         .await
         .expect_err("an empty key is refused");
     assert!(
-        matches!(refused.error(), KinesisError::Publish { .. }),
+        matches!(
+            refused,
+            PublishError::Publish {
+                source: KinesisError::Publish { .. },
+                ..
+            }
+        ),
         "got {refused}"
     );
 
     let refused = publisher
-        .publish(
-            OutgoingMessage::produced("orders", BytesMut::zeroed(10 * 1024 * 1024)),
-            None,
-        )
+        .message(&Raw(vec![0; 10 * 1024 * 1024]))
+        .to("orders")
+        .publish()
         .await
         .expect_err("a record over 10 MiB is refused");
     assert!(
-        matches!(refused.error(), KinesisError::Publish { .. }),
+        matches!(
+            refused,
+            PublishError::Publish {
+                source: KinesisError::Publish { .. },
+                ..
+            }
+        ),
         "got {refused}"
     );
     assert_eq!(broker.published("orders"), Vec::new());
 
     // A stream raised past the 1 MiB default takes a record of several MiB.
     publisher
-        .publish(
-            OutgoingMessage::produced("orders", BytesMut::zeroed(2 * 1024 * 1024)),
-            None,
-        )
+        .message(&Raw(vec![0; 2 * 1024 * 1024]))
+        .to("orders")
+        .publish()
         .await
         .expect("a record of 2 MiB is accepted");
 }
-
-/// Bytes the case already holds encoded, published as they are.
-#[derive(ruststream::Outgoing, ruststream::Serialized)]
-struct Raw(Vec<u8>);
 
 // A sequence number is a decimal wider than any integer type, as the service's are, so a handler
 // that reads one as a number fails here where it would fail against the service.
@@ -197,10 +208,10 @@ async fn a_header_arrives_as_the_envelope_carries_it() {
     headers.insert("x-raw", Bytes::from_static(&[0xff, 0xfe]));
     broker
         .publisher()
-        .publish(
-            OutgoingMessage::produced("orders", BytesMut::from(&b"one"[..])).with_headers(headers),
-            None,
-        )
+        .message(&Raw(b"one".to_vec()))
+        .to("orders")
+        .with_headers(headers)
+        .publish()
         .await
         .expect("the publish succeeds");
 
@@ -268,10 +279,9 @@ async fn a_publisher_handed_out_before_connect_publishes_in_process() {
     let mut subscriber = subscribe(&connected, "orders").await;
 
     early
-        .publish(
-            OutgoingMessage::produced("orders", BytesMut::from(&b"early"[..])),
-            None,
-        )
+        .message(&Raw(b"early".to_vec()))
+        .to("orders")
+        .publish()
         .await
         .expect("the publish succeeds");
 

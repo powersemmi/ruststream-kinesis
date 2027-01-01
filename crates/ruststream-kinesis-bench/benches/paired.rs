@@ -96,13 +96,13 @@ use aws_sdk_kinesis::types::{
     SubscribeToShardEventStream,
 };
 use futures::StreamExt as _;
-use ruststream::runtime::RunningApp;
+use ruststream::runtime::{MessageWire, RunningApp, Serialized, SerializedWire, WireBytes};
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, StartAt,
-    Subscriber, SubscriptionSource,
+    Broker, CallerName, ConnectedBroker, EncodeBuf, IncomingMessage, MessageHeaders, NoHeaders,
+    OutgoingDestination, Settle, StartAt, Subscriber, SubscriptionSource,
 };
 use ruststream_kinesis::prelude::*;
-use ruststream_kinesis::{DynamoLeaseStore, KinesisPublishOptions, KinesisPublisher, LeaseStore};
+use ruststream_kinesis::{DynamoLeaseStore, KinesisPublisher, LeaseStore};
 use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
@@ -512,6 +512,29 @@ async fn round_trip(config: &SdkConfig, stream: &str) -> (Duration, usize) {
     (started.elapsed() / calls, calls as usize)
 }
 
+/// A record body the run already holds encoded, published as it is.
+struct Body<'a>(&'a [u8]);
+
+impl Serialized for Body<'_> {
+    type Error = Infallible;
+
+    fn wire_bytes(&self, _buf: &mut EncodeBuf) -> Result<WireBytes<'_>, Infallible> {
+        Ok(WireBytes::Own(self.0))
+    }
+}
+
+impl MessageWire for Body<'_> {
+    type Wire = SerializedWire;
+}
+
+impl MessageHeaders for Body<'_> {
+    type Contract = NoHeaders;
+}
+
+impl OutgoingDestination for Body<'_> {
+    type Form = CallerName;
+}
+
 /// The publish side of one half: the client this crate wraps, or this crate's own publisher.
 ///
 /// A record is one `PutRecord` either way, because that is what the crate's publisher issues; a
@@ -541,12 +564,10 @@ impl Ingress {
                     .map(|_| ())
                     .map_err(|err| err.to_string()),
                 Self::Adapter(publisher) => publisher
-                    .publish(
-                        OutgoingMessage::new(stream, body),
-                        Some(&KinesisPublishOptions {
-                            partition_key: Some(PARTITION_KEY.to_owned()),
-                        }),
-                    )
+                    .message(&Body(body))
+                    .to(stream)
+                    .partition_key(PARTITION_KEY)
+                    .publish()
                     .await
                     .map_err(|err| err.to_string()),
             };

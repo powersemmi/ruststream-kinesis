@@ -21,3 +21,7 @@ mod split_instances_kinesis;
 mod split_start_kinesis;
 mod streams_kinesis;
 mod tip_kinesis;
+
+/// Bytes a case already holds encoded, published as they are.
+#[derive(ruststream::Outgoing, ruststream::Serialized)]
+struct Raw(Vec<u8>);

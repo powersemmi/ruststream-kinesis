@@ -707,9 +707,9 @@ where
 
 #[cfg(all(test, feature = "testing"))]
 mod tests {
-    use ruststream::runtime::PublishExt;
+    use ruststream::runtime::{PublishError, PublishExt};
     use ruststream::testing::{InProcess, TestableBroker};
-    use ruststream::{HeaderMap, Outgoing, OutgoingMessage, Serialized};
+    use ruststream::{HeaderMap, Outgoing, Serialized};
 
     use super::*;
     use crate::{KinesisBroker, NoOp};
@@ -805,10 +805,10 @@ mod tests {
         headers.insert(PARTITION_KEY_HEADER, "by-hand");
         broker
             .publisher()
-            .publish(
-                OutgoingMessage::new("jobs", b"payload").with_headers(headers),
-                None,
-            )
+            .message(&payload())
+            .to("jobs")
+            .with_headers(headers)
+            .publish()
             .await
             .expect("the publish succeeds");
 
@@ -895,14 +895,14 @@ mod tests {
 
         let refused = broker
             .publisher()
-            .publish(
-                OutgoingMessage::new("jobs", b"payload").with_headers(headers),
-                None,
-            )
+            .message(&payload())
+            .to("jobs")
+            .with_headers(headers)
+            .publish()
             .await;
 
-        let Err(err) = refused else {
-            panic!("a header the envelope has no place for was published");
+        let Err(PublishError::Publish { source: err, .. }) = refused else {
+            panic!("a header the envelope has no place for was not refused: {refused:?}");
         };
         assert_eq!(
             err.to_string(),

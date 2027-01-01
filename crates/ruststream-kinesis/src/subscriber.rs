@@ -1062,6 +1062,8 @@ impl<Env: Envelope> Subscriber for KinesisSubscriber<Env> {
     type Message = KinesisMessage<Env>;
     type Error = KinesisError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     fn stream(
         &mut self,
     ) -> impl Stream<Item = Result<KinesisMessage<Env>, KinesisError>> + Send + '_ {
