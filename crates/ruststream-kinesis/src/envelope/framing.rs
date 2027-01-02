@@ -8,7 +8,6 @@
 
 use std::any::{Any, TypeId};
 use std::fmt;
-use std::sync::Arc;
 
 use ruststream::BytesMut;
 #[cfg(feature = "testing")]
@@ -84,7 +83,7 @@ impl<Env: Envelope> Wire for Env {
 }
 
 /// The envelope a subscription recorded for the stream it reads.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(crate) enum Framing {
     /// The broker's own envelope, whatever its type.
     Own,
@@ -97,7 +96,7 @@ pub(crate) enum Framing {
     #[cfg(feature = "msgpack")]
     FramedMsgpack,
     /// An envelope of the service's own, with the subscription's value of it.
-    Service(Arc<dyn Wire>),
+    Service(&'static dyn Wire),
 }
 
 impl fmt::Debug for Framing {
@@ -150,7 +149,7 @@ macro_rules! dispatch {
                 $call
             }
             $crate::envelope::Framing::Service(service) => {
-                let $envelope = &*service;
+                let $envelope = service;
                 $call
             }
         }
@@ -181,7 +180,10 @@ impl Framing {
         match built_in {
             Some(_) if TypeId::of::<Named::Chosen>() == TypeId::of::<Own>() => Self::Own,
             Some(framing) => framing,
-            None => Self::Service(Arc::new(envelope.clone())),
+            // Leaked so `Framing` is `Copy`: one value for every opening of a subscription with
+            // an envelope of its own, which lives as long as the process. An opening that failed
+            // leaves its value too.
+            None => Self::Service(Box::leak(Box::new(envelope.clone()))),
         }
     }
 

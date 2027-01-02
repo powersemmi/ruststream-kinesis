@@ -29,21 +29,14 @@ impl ReadEnvelopes {
     /// Records the envelope a subscription that has opened reads `stream` in.
     pub(crate) fn record(&self, stream: &str, framing: Framing) {
         let mut streams = self.streams.write().unwrap_or_else(PoisonError::into_inner);
-        let replaced = match framing {
+        match framing {
             Framing::Own => streams.remove(stream),
             framing => streams.insert(stream.to_owned(), framing),
         };
         self.other.store(!streams.is_empty(), Ordering::Relaxed);
-        // The service's envelope may be behind the replaced entry, and its drop is not run
-        // under the lock.
-        drop(streams);
-        drop(replaced);
     }
 
     /// The envelope `stream` is read in: the broker's own, unless a subscription said otherwise.
-    ///
-    /// The entry is handed out by value, so no code of a service's envelope runs under the
-    /// table's lock.
     pub(crate) fn envelope_of(&self, stream: &str) -> Framing {
         if !self.other.load(Ordering::Relaxed) {
             return Framing::Own;
@@ -52,7 +45,7 @@ impl ReadEnvelopes {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(stream)
-            .cloned()
+            .copied()
             .unwrap_or(Framing::Own)
     }
 }
