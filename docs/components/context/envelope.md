@@ -70,6 +70,8 @@ The generated AsyncAPI document reports the envelope and the media type of its d
 A layout another system already writes is an [`Envelope`](api:ruststream_kinesis::envelope::Envelope) of the service.
 `seal` writes a record, `body` finds the payload in one, and `read_headers` reads its headers on the first request.
 A layout with no room for headers sets `CARRIES_HEADERS` to `false`, and then behaves as [`NoOp`](without-headers.md) does.
+An envelope that keeps only some headers must keep `x-ruststream-retry-count` too.
+Kinesis counts no deliveries, so without that header a cap on retries never acts, for `retry` and `retry_after` alike.
 Writing a stream that a subscription reads in such an envelope costs the default publisher one shared lock and one indirect call for each record.
 What `seal` refuses is not written: the publish fails with the envelope's error.
 
