@@ -417,7 +417,7 @@ impl<Env: Envelope> ConnectedKinesisBroker<Env> {
         } = descriptor;
         let envelope = envelope.choose(&self.envelope);
         let claim = self.streams.claim(&stream)?;
-        let framing = Framing::of::<Env, _>(&envelope);
+        let framing = Framing::of::<Env, Named>(&envelope);
         let core = match &self.link {
             Link::Aws(core) => core,
             #[cfg(feature = "testing")]

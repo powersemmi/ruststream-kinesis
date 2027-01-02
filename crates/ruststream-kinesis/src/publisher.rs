@@ -288,10 +288,6 @@ impl<Env: Envelope> Publisher for KinesisPublisher<Env> {
             envelope => envelope.seal(headers, payload).map_err(|source| KinesisError::Envelope {
                 stream: stream.to_owned(),
                 source,
-            }),
-            unrouted => Err(KinesisError::Unrouted {
-                stream: stream.to_owned(),
-                envelope: unrouted,
             })
         )?;
         Ok(core

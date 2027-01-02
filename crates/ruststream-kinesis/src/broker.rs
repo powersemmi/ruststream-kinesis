@@ -601,7 +601,7 @@ impl<Env: Envelope> ConnectedKinesisBroker<Env> {
         let envelope = named.choose(&self.envelope);
         descriptor.validate()?;
         let claim = self.streams.claim(descriptor.stream())?;
-        let framing = Framing::of::<Env, _>(&envelope);
+        let framing = Framing::of::<Env, Named>(&envelope);
         let core = match &self.link {
             Link::Aws(core) => core,
             #[cfg(feature = "testing")]
@@ -746,12 +746,8 @@ impl<Env: Envelope> TestableBroker for ConnectedKinesisBroker<Env> {
 
     fn inject(&self, message: OutgoingMessage<'_>) {
         let stream = message.name().to_owned();
-        // A record from outside is written the way the stream is read. The harness has no type
-        // for a service's own envelope, so there it stays in the broker's.
-        let framing = match self.envelopes.envelope_of(&stream) {
-            Framing::Unrouted(_) => Framing::Own,
-            framing => framing,
-        };
+        // A record from outside is written the way the stream is read.
+        let framing = self.envelopes.envelope_of(&stream);
         if let Err(err) = self.bus("inject").inject(message, framing, &self.envelope) {
             panic!("the injected record to {stream:?} is not one the service takes: {err}");
         }

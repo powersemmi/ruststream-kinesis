@@ -89,21 +89,6 @@ pub enum KinesisError {
         source: Box<dyn StdError + Send + Sync>,
     },
 
-    /// A publish through the default publisher to a stream that a subscription of this broker
-    /// reads in an envelope of the service's own, on a broker with another envelope. The default
-    /// publisher cannot write it: name it on the policy.
-    #[error(
-        "the subscription to '{stream}' reads the envelope `{envelope}`, which the default \
-         publisher does not write on a broker with another envelope; name it on the policy with \
-         `KinesisPublish::envelope`"
-    )]
-    Unrouted {
-        /// The stream the message was published to.
-        stream: String,
-        /// The type of the envelope the subscription reads in.
-        envelope: &'static str,
-    },
-
     /// The handle is used before `connect` filled the shared connection, or after `shutdown`. A
     /// seek handle reports it after its subscription is dropped too.
     #[error("kinesis broker is not connected")]

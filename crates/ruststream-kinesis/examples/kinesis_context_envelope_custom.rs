@@ -111,7 +111,7 @@ mod tests {
 
     use super::{Order, TenantLine, app};
 
-    /// A record exactly as the legacy producer writes it.
+    /// Bytes for the publisher to carry as the payload.
     #[derive(Outgoing, Serialized)]
     #[outgoing(name = "orders")]
     struct Legacy(Vec<u8>);
@@ -119,8 +119,13 @@ mod tests {
     #[tokio::test]
     async fn the_tenant_line_reaches_the_handler_as_a_header() -> Result<(), Box<dyn Error>> {
         let tb = TestApp::start(app()).await?;
+        // The harness writes the record in the subscription's envelope, so the tenant header
+        // becomes the line the legacy producer writes.
+        let mut headers = HeaderMap::new();
+        headers.insert("tenant", "acme");
         tb.broker::<KinesisBroker>()
-            .message(&Legacy(b"tenant=acme\n{\"id\":7}".to_vec()))
+            .message(&Order { id: 7 })
+            .with_headers(headers)
             .publish()
             .await?;
 

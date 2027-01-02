@@ -38,7 +38,7 @@ pub(crate) use deliveries::{LogDeliveries, Release};
 pub(crate) use seek::LogSeeker;
 
 use crate::claim::StreamClaim;
-use crate::envelope::{Envelope, EnvelopeError, EnvelopeHeaders, Framing, dispatch};
+use crate::envelope::{Envelope, EnvelopeError, EnvelopeHeaders, Framing, Wire, dispatch};
 use crate::error::KinesisError;
 use crate::message::PARTITION_KEY_HEADER;
 use crate::publisher::{KinesisPublishOptions, resolve_partition_key};
@@ -225,17 +225,13 @@ fn write_as(
         envelope => write(envelope, headers, payload).map_err(|source| KinesisError::Envelope {
             stream: stream.to_owned(),
             source,
-        }),
-        unrouted => Err(KinesisError::Unrouted {
-            stream: stream.to_owned(),
-            envelope: unrouted,
         })
     )
 }
 
 /// A record's data written in `envelope`, and what that envelope reads back from it.
 fn write(
-    envelope: &impl Envelope,
+    envelope: &(impl Wire + ?Sized),
     headers: &HeaderMap,
     payload: BytesMut,
 ) -> Result<(Vec<u8>, ReadBack), EnvelopeError> {

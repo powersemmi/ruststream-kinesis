@@ -29,15 +29,21 @@ impl ReadEnvelopes {
     /// Records the envelope a subscription that has opened reads `stream` in.
     pub(crate) fn record(&self, stream: &str, framing: Framing) {
         let mut streams = self.streams.write().unwrap_or_else(PoisonError::into_inner);
-        if framing == Framing::Own {
-            streams.remove(stream);
-        } else {
-            streams.insert(stream.to_owned(), framing);
-        }
+        let replaced = match framing {
+            Framing::Own => streams.remove(stream),
+            framing => streams.insert(stream.to_owned(), framing),
+        };
         self.other.store(!streams.is_empty(), Ordering::Relaxed);
+        // The service's envelope may be behind the replaced entry, and its drop is not run
+        // under the lock.
+        drop(streams);
+        drop(replaced);
     }
 
     /// The envelope `stream` is read in: the broker's own, unless a subscription said otherwise.
+    ///
+    /// The entry is handed out by value, so no code of a service's envelope runs under the
+    /// table's lock.
     pub(crate) fn envelope_of(&self, stream: &str) -> Framing {
         if !self.other.load(Ordering::Relaxed) {
             return Framing::Own;
@@ -46,7 +52,7 @@ impl ReadEnvelopes {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(stream)
-            .copied()
+            .cloned()
             .unwrap_or(Framing::Own)
     }
 }
@@ -99,14 +105,14 @@ mod tests {
     #[test]
     fn a_stream_is_read_in_the_envelope_recorded_last() {
         let envelopes = ReadEnvelopes::default();
-        assert_eq!(envelopes.envelope_of("orders"), Framing::Own);
+        assert!(matches!(envelopes.envelope_of("orders"), Framing::Own));
         envelopes.record("orders", Framing::NoOp);
         envelopes.record("audit", Framing::Rsk);
-        assert_eq!(envelopes.envelope_of("orders"), Framing::NoOp);
-        assert_eq!(envelopes.envelope_of("other"), Framing::Own);
+        assert!(matches!(envelopes.envelope_of("orders"), Framing::NoOp));
+        assert!(matches!(envelopes.envelope_of("other"), Framing::Own));
         envelopes.record("orders", Framing::Own);
-        assert_eq!(envelopes.envelope_of("orders"), Framing::Own);
-        assert_eq!(envelopes.envelope_of("audit"), Framing::Rsk);
+        assert!(matches!(envelopes.envelope_of("orders"), Framing::Own));
+        assert!(matches!(envelopes.envelope_of("audit"), Framing::Rsk));
     }
 
     #[test]

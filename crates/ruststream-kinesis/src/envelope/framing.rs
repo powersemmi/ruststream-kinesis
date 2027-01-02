@@ -2,12 +2,17 @@
 //!
 //! The default publisher writes each stream the way the subscription reading it reads, and which
 //! envelope that is depends on a subscription that opens at runtime, so the table holds a value
-//! that names the envelope instead of its type. Every value it can hold is written by a direct
-//! call: the broker's own envelope through the publisher's type parameter, and each built-in
-//! envelope by its variant. An envelope that is neither, a service's own type on a subscription
-//! of a broker with another envelope, is written only through a policy that names it.
+//! that names the envelope instead of its type. The broker's own envelope is written through the
+//! publisher's type parameter and each built-in one by its variant, by a direct call. An envelope
+//! of the service's own is held by the subscription's value of it, behind a pointer.
 
-use std::any::{Any, TypeId, type_name};
+use std::any::{Any, TypeId};
+use std::fmt;
+use std::sync::Arc;
+
+use ruststream::BytesMut;
+#[cfg(feature = "testing")]
+use ruststream::HeaderMap;
 
 #[cfg(feature = "cbor")]
 use ruststream::codec::CborCodec;
@@ -18,10 +23,68 @@ use ruststream::codec::MsgpackCodec;
 
 #[cfg(any(feature = "json", feature = "cbor", feature = "msgpack"))]
 use super::Framed;
-use super::{Envelope, NoOp, Rsk};
+#[cfg(feature = "testing")]
+use super::{Body, MalformedHeaders};
+use super::{ChooseEnvelope, Envelope, EnvelopeError, EnvelopeHeaders, NoOp, Rsk};
+
+/// [`Envelope`] without the parts a pointer cannot hold: its value writes a stream whose type the
+/// broker's table does not name.
+pub(crate) trait Wire: Send + Sync {
+    /// [`Envelope::seal`].
+    fn seal(
+        &self,
+        headers: EnvelopeHeaders<'_>,
+        payload: BytesMut,
+    ) -> Result<Vec<u8>, EnvelopeError>;
+
+    /// [`Envelope::CARRIES_HEADERS`].
+    fn carries_headers(&self) -> bool;
+
+    /// [`Envelope::body`], which the in-process log reads a record back with.
+    #[cfg(feature = "testing")]
+    fn body(&self, record: &[u8]) -> Body;
+
+    /// [`Envelope::read_headers`], which the in-process log reads a record back with.
+    #[cfg(feature = "testing")]
+    fn read_headers(
+        &self,
+        record: &[u8],
+        body: &Body,
+        headers: &mut HeaderMap,
+    ) -> Result<(), MalformedHeaders>;
+}
+
+impl<Env: Envelope> Wire for Env {
+    fn seal(
+        &self,
+        headers: EnvelopeHeaders<'_>,
+        payload: BytesMut,
+    ) -> Result<Vec<u8>, EnvelopeError> {
+        Envelope::seal(self, headers, payload)
+    }
+
+    fn carries_headers(&self) -> bool {
+        Env::CARRIES_HEADERS
+    }
+
+    #[cfg(feature = "testing")]
+    fn body(&self, record: &[u8]) -> Body {
+        Envelope::body(self, record)
+    }
+
+    #[cfg(feature = "testing")]
+    fn read_headers(
+        &self,
+        record: &[u8],
+        body: &Body,
+        headers: &mut HeaderMap,
+    ) -> Result<(), MalformedHeaders> {
+        Envelope::read_headers(self, record, body, headers)
+    }
+}
 
 /// The envelope a subscription recorded for the stream it reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) enum Framing {
     /// The broker's own envelope, whatever its type.
     Own,
@@ -33,15 +96,31 @@ pub(crate) enum Framing {
     FramedCbor,
     #[cfg(feature = "msgpack")]
     FramedMsgpack,
-    /// A service's own envelope, by its type name, on a subscription of a broker with another
-    /// one: the default publisher has no type to write it with.
-    Unrouted(&'static str),
+    /// An envelope of the service's own, with the subscription's value of it.
+    Service(Arc<dyn Wire>),
 }
 
-/// Runs `$call` on the envelope behind `$framing`, by type, the broker's own being `$own`; an
-/// unrouted envelope answers `$refusal`.
+impl fmt::Debug for Framing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Own => "Own",
+            Self::Rsk => "Rsk",
+            Self::NoOp => "NoOp",
+            #[cfg(feature = "json")]
+            Self::FramedJson => "FramedJson",
+            #[cfg(feature = "cbor")]
+            Self::FramedCbor => "FramedCbor",
+            #[cfg(feature = "msgpack")]
+            Self::FramedMsgpack => "FramedMsgpack",
+            Self::Service(_) => "Service",
+        })
+    }
+}
+
+/// Runs `$call` on the envelope behind `$framing`, the broker's own being `$own`: by type, and
+/// through [`Wire`] for one of the service's own.
 macro_rules! dispatch {
-    ($framing:expr, $own:expr, $envelope:ident => $call:expr, $unrouted:ident => $refusal:expr) => {
+    ($framing:expr, $own:expr, $envelope:ident => $call:expr) => {
         match $framing {
             $crate::envelope::Framing::Own => {
                 let $envelope = $own;
@@ -70,7 +149,10 @@ macro_rules! dispatch {
                 let $envelope = &$crate::envelope::Framed::new(::ruststream::codec::MsgpackCodec);
                 $call
             }
-            $crate::envelope::Framing::Unrouted($unrouted) => $refusal,
+            $crate::envelope::Framing::Service(service) => {
+                let $envelope = &*service;
+                $call
+            }
         }
     };
 }
@@ -78,45 +160,64 @@ macro_rules! dispatch {
 pub(crate) use dispatch;
 
 impl Framing {
-    /// How the table holds `envelope` on a broker whose own envelope is `Own`.
-    pub(crate) fn of<Own: Envelope, Env: Envelope>(envelope: &Env) -> Self {
-        if TypeId::of::<Env>() == TypeId::of::<Own>() {
+    /// How the table holds `envelope`, which a subscription naming `Named` reads in on a broker
+    /// whose own envelope is `Own`.
+    ///
+    /// A subscription that names none reads the broker's value. A service's own envelope is held
+    /// by the subscription's value even when the broker has one of the same type: two values of
+    /// one type may write differently.
+    pub(crate) fn of<Own: Envelope, Named: ChooseEnvelope<Own>>(envelope: &Named::Chosen) -> Self {
+        if Named::declared().is_none() {
             return Self::Own;
         }
         let any: &dyn Any = envelope;
-        if any.is::<Rsk>() {
-            return Self::Rsk;
+        let built_in = if any.is::<Rsk>() {
+            Some(Self::Rsk)
+        } else if any.is::<NoOp>() {
+            Some(Self::NoOp)
+        } else {
+            Self::framed(any)
+        };
+        match built_in {
+            Some(_) if TypeId::of::<Named::Chosen>() == TypeId::of::<Own>() => Self::Own,
+            Some(framing) => framing,
+            None => Self::Service(Arc::new(envelope.clone())),
         }
-        if any.is::<NoOp>() {
-            return Self::NoOp;
-        }
+    }
+
+    /// The variant of a framed envelope over one of the framework's codecs.
+    // Without a codec feature there is no such variant, and nothing reads the value.
+    #[cfg_attr(
+        not(any(feature = "json", feature = "cbor", feature = "msgpack")),
+        allow(unused_variables)
+    )]
+    fn framed(any: &dyn Any) -> Option<Self> {
         #[cfg(feature = "json")]
         if any.is::<Framed<JsonCodec>>() {
-            return Self::FramedJson;
+            return Some(Self::FramedJson);
         }
         #[cfg(feature = "cbor")]
         if any.is::<Framed<CborCodec>>() {
-            return Self::FramedCbor;
+            return Some(Self::FramedCbor);
         }
         #[cfg(feature = "msgpack")]
         if any.is::<Framed<MsgpackCodec>>() {
-            return Self::FramedMsgpack;
+            return Some(Self::FramedMsgpack);
         }
-        Self::Unrouted(type_name::<Env>())
+        None
     }
 
     /// Whether the envelope behind this framing, the broker's own being `own`, carries headers.
-    /// An unrouted one answers `true`: the default publisher refuses to write it.
     pub(crate) fn carries_headers<Own: Envelope>(self, own: &Own) -> bool {
-        const fn answer<Env: Envelope>(_: &Env) -> bool {
-            Env::CARRIES_HEADERS
-        }
-        dispatch!(self, own, envelope => answer(envelope), _unrouted => true)
+        dispatch!(self, own, envelope => Wire::carries_headers(envelope))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use ruststream::HeaderMap;
+
+    use super::super::{Body, Inherit, MalformedHeaders};
     use super::*;
 
     #[derive(Clone)]
@@ -127,49 +228,48 @@ mod tests {
 
         fn seal(
             &self,
-            headers: super::super::EnvelopeHeaders<'_>,
-            payload: ruststream::BytesMut,
-        ) -> Result<Vec<u8>, super::super::EnvelopeError> {
-            NoOp.seal(headers, payload)
+            headers: EnvelopeHeaders<'_>,
+            payload: BytesMut,
+        ) -> Result<Vec<u8>, EnvelopeError> {
+            Envelope::seal(&NoOp, headers, payload)
         }
 
-        fn body(&self, record: &[u8]) -> super::super::Body {
-            NoOp.body(record)
+        fn body(&self, record: &[u8]) -> Body {
+            Envelope::body(&NoOp, record)
         }
 
         fn read_headers(
             &self,
             record: &[u8],
-            body: &super::super::Body,
-            headers: &mut ruststream::HeaderMap,
-        ) -> Result<(), super::super::MalformedHeaders> {
-            NoOp.read_headers(record, body, headers)
+            body: &Body,
+            headers: &mut HeaderMap,
+        ) -> Result<(), MalformedHeaders> {
+            Envelope::read_headers(&NoOp, record, body, headers)
         }
     }
 
     #[test]
     fn a_table_entry_names_the_envelope_and_answers_for_it() {
-        assert_eq!(Framing::of::<Rsk, _>(&Rsk), Framing::Own);
-        assert_eq!(Framing::of::<NoOp, _>(&NoOp), Framing::Own);
-        assert_eq!(Framing::of::<Rsk, _>(&NoOp), Framing::NoOp);
-        assert_eq!(Framing::of::<NoOp, _>(&Rsk), Framing::Rsk);
-        assert_eq!(Framing::of::<Custom, _>(&Custom), Framing::Own);
-        assert!(matches!(
-            Framing::of::<Rsk, _>(&Custom),
-            Framing::Unrouted(name) if name.ends_with("Custom")
-        ));
-        assert!(!Framing::NoOp.carries_headers(&Rsk));
-        assert!(Framing::Rsk.carries_headers(&NoOp));
-        assert!(!Framing::Own.carries_headers(&NoOp));
+        use Framing as F;
+
+        assert!(matches!(F::of::<Rsk, Rsk>(&Rsk), F::Own));
+        assert!(matches!(F::of::<NoOp, NoOp>(&NoOp), F::Own));
+        assert!(matches!(F::of::<Rsk, NoOp>(&NoOp), F::NoOp));
+        assert!(matches!(F::of::<NoOp, Rsk>(&Rsk), F::Rsk));
+        assert!(matches!(F::of::<Custom, Inherit>(&Custom), F::Own));
+        assert!(matches!(F::of::<Custom, Custom>(&Custom), F::Service(_)));
+        assert!(matches!(F::of::<Rsk, Custom>(&Custom), F::Service(_)));
+        assert!(!F::NoOp.carries_headers(&Rsk));
+        assert!(F::Rsk.carries_headers(&NoOp));
+        assert!(!F::Own.carries_headers(&NoOp));
+        assert!(F::of::<Rsk, Custom>(&Custom).carries_headers(&NoOp));
     }
 
     #[cfg(feature = "json")]
     #[test]
     fn a_framed_envelope_is_held_by_its_codec() {
-        assert_eq!(
-            Framing::of::<Rsk, _>(&Framed::new(JsonCodec)),
-            Framing::FramedJson
-        );
-        assert!(Framing::FramedJson.carries_headers(&NoOp));
+        let framing = Framing::of::<Rsk, Framed<JsonCodec>>(&Framed::new(JsonCodec));
+        assert!(matches!(framing, Framing::FramedJson));
+        assert!(framing.carries_headers(&NoOp));
     }
 }

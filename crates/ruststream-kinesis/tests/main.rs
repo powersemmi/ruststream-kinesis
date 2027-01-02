@@ -15,6 +15,7 @@ mod in_process_kinesis;
 mod integration_kinesis;
 mod leases_kinesis;
 mod noop;
+mod own_envelope_kinesis;
 mod positions_kinesis;
 mod prelude_kinesis;
 mod runtimes_kinesis;

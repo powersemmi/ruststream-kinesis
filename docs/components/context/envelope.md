@@ -30,7 +30,7 @@ The choice is a type, so it costs nothing per record.
 
 A publish position that names no envelope, and the default publisher, write a stream in the envelope the subscription of this broker reads it in, and any other stream in the broker's.
 This covers what this process reads: a stream that another service reads in another envelope takes it from the policy.
-An envelope of the service's own, on a subscription of a broker with another envelope, is written only through a policy that names it: a publish without one fails with [`KinesisError::Unrouted`](api:ruststream_kinesis::KinesisError::Unrouted).
+This holds for [an envelope of your own](#an-envelope-of-your-own) too: a retry copy, a dead letter and a reply are written with the subscription's value of it, also where the broker has an envelope of the same type with another value.
 [`broker.publisher()`](api:ruststream_kinesis::KinesisBroker::publisher) always writes the broker's envelope.
 
 A delivery finds its payload when it is made and reads the headers only when something asks for them.
@@ -70,10 +70,12 @@ The generated AsyncAPI document reports the envelope and the media type of its d
 A layout another system already writes is an [`Envelope`](api:ruststream_kinesis::envelope::Envelope) of the service.
 `seal` writes a record, `body` finds the payload in one, and `read_headers` reads its headers on the first request.
 A layout with no room for headers sets `CARRIES_HEADERS` to `false`, and then behaves as [`NoOp`](without-headers.md) does.
+Writing a stream that a subscription reads in such an envelope costs the default publisher one shared lock and one indirect call for each record.
+What `seal` refuses is not written: the publish fails with the envelope's error.
 
 ## Testing
 
-The harness's [`TestApp`](../testing/index.md) writes a record the way the broker's envelope writes it.
+The harness's [`TestApp`](../testing/index.md) writes a record into a stream in the envelope its subscription reads it in, a service's own included, and into any other stream in the broker's.
 It knows `KinesisBroker` in the default envelope and in `NoOp`, and in `Framed` over each codec whose feature the crate has on (`json`, `cbor`, `msgpack`).
 A test of a broker in an envelope of the service's own registers that broker once: `ruststream::register_testable_broker!(KinesisBroker<TenantLine>);`.
 

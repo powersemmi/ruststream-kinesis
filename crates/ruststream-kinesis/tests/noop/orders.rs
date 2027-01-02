@@ -158,7 +158,7 @@ impl Envelope for Tagged {
 }
 
 #[tokio::test]
-async fn a_services_own_envelope_is_refused_naming_it_and_the_way_out() {
+async fn a_services_own_envelope_is_written_by_the_default_publisher() {
     let broker = connected().await;
     let publisher = publisher(&broker).await;
     let _subscriber = broker
@@ -166,15 +166,10 @@ async fn a_services_own_envelope_is_refused_naming_it_and_the_way_out() {
         .await
         .expect("the subscription opens");
 
-    let refused = publisher
+    publisher
         .message(&Raw(b"body".to_vec()))
         .to("jobs")
         .publish()
         .await
-        .expect_err("the default publisher has no type to write it with")
-        .to_string();
-
-    for words in ["jobs", "Tagged", "KinesisPublish::envelope"] {
-        assert!(refused.contains(words), "no {words:?} in: {refused}");
-    }
+        .expect("the publisher writes the subscription's envelope");
 }

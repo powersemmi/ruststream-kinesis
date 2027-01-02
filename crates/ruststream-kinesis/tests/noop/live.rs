@@ -16,6 +16,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::*;
 use crate::live;
+use crate::own_envelope_kinesis::Tenant;
 
 /// How long a record the test expects is waited for.
 const BOUND: Duration = Duration::from_secs(30);
@@ -249,6 +250,41 @@ copy_at_shutdown!(
     "late-fan",
     |stream: &str| KinesisFanOut::new(stream, ConsumerName::new("c")).envelope(NoOp)
 );
+
+/// A copy of a stream read in a service's own envelope is written in it, with the subscription's
+/// value, although the broker has another envelope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_in_a_services_own_envelope_is_read_again() -> Result<(), Failure> {
+    let Some(stand) = Stand::open().await else {
+        return Ok(());
+    };
+    let stream = stand.name("own");
+    stand.create(&stream).await;
+
+    let (handler, mut seen) = Answer::new(Some(|| HandlerOutcome::retry_after(DELAY)));
+    let running = RustStream::new(AppInfo::new("noop", "0.1.0"))
+        .with_broker(stand.broker(), |b| {
+            b.include(
+                subscriber(
+                    KinesisStream::new(&stream).envelope(Tenant::new("b")),
+                    handler,
+                )
+                .build()
+                .start_at(KinesisPosition::horizon()),
+            )
+        })
+        .start()
+        .await?;
+    stand.put(&stream, br#"TEN:b||{"id":1}"#).await;
+    assert_eq!(delivered(&mut seen).await, 1);
+    assert_eq!(delivered(&mut seen).await, 1);
+    nothing_more(&mut seen).await;
+    running.shutdown().await?;
+    for record in stand.records(&stream, 2).await {
+        assert!(record.starts_with(b"TEN:b|"), "{record:?}");
+    }
+    Ok(())
+}
 
 /// The first subscription answers into the stream of the second, which opens after it. A reply
 /// without headers is the payload in either envelope, so the second reads it whenever it is sent.

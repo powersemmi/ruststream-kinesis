@@ -29,6 +29,8 @@ use ruststream::{BytesMut, HeaderMap};
 mod framing;
 
 pub use framed::{FrameCodec, Framed};
+#[cfg(feature = "testing")]
+pub(crate) use framing::Wire;
 pub(crate) use framing::{Framing, dispatch};
 pub use noop::NoOp;
 pub use rsk::Rsk;
