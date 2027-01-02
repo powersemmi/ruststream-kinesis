@@ -20,7 +20,7 @@ It is read back by the same decoding, so a delivery carries the [position](../po
 Each stream is one retained log with one shard, so every record of a stream is ordered against every other.
 A subscription opens at the tip, and [`start_at`](../positions/start-at.md) and a [seek](../positions/seek.md) read the retained log again from the position they name.
 A plain [`retry`](../settlement/index.md) with neither a cap nor a dead-letter stream is a requeue the stream cannot perform, so the record does not come back.
-Under [`max_attempts`](../settlement/dead-letters.md) it is a copy published at once, and that comes back; so does a [`retry_after`](../settlement/retry-after.md) copy, once `tb.advance()` passes its delay under `tokio::time::pause()`.
+Under [`max_attempts`](../settlement/dead-letters.md) above one it is a copy published at once, and that comes back; so does a [`retry_after`](../settlement/retry-after.md) copy, once `tb.advance()` passes its delay under `tokio::time::pause()`.
 
 The transport refuses what the service refuses.
 A stream name the service does not accept, a partition key outside 1 to 256 characters, and a record over 10 MiB, the most a stream can be configured to take, are refused with the service's error.

@@ -13,7 +13,7 @@ import TabItem from '@theme/TabItem';
 
 The cap counts the first delivery too.
 Kinesis keeps no delivery count, so the count travels with the record in [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER).
-Under a cap every retry is a copy published back to the stream, the immediate [`retry`](./index.md) too, because only a copy carries the count forward.
+Under a cap above one every retry is a copy published back to the stream, the immediate [`retry`](./index.md) too, because only a copy carries the count forward.
 When a retry would make the delivery the `n`-th one, the runtime settles it and publishes the record to the dead-letter stream instead, without the delay.
 The record keeps its payload, its headers and its partition key; its retry count says how many times it was delivered.
 A dead-letter stream written [without headers](../context/without-headers.md) gets the payload alone.

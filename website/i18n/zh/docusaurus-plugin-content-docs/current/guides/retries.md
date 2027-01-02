@@ -36,7 +36,7 @@ Kinesis 既不扣留记录，也不统计投递次数，也没有死信队列。
 
 [`retry_after`](api:ruststream::runtime::HandlerOutcome::retry_after) 结算这条记录，并在延迟过去后把一份副本发布回 `refunds`。副本带着重试次数消息头（[`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER)），其值加一。副本在服务的内存中等待，所以它是至多一次的：在延迟结束前停止的进程会丢失它，而原记录已经位于检查点之后。
 
-在声明了上限时，[`retry`](api:ruststream::runtime::HandlerOutcome::retry) 也会变成一份副本，并立即发布。没有上限时，它让分片的检查点停在这条记录前面，[检查点与投递保证](checkpoints.md)展示了这一点。
+在声明了大于 1 的上限时，[`retry`](api:ruststream::runtime::HandlerOutcome::retry) 也会变成一份副本，并立即发布。没有上限时，它让分片的检查点停在这条记录前面，[检查点与投递保证](checkpoints.md)展示了这一点。
 
 ## 上限与死信流 {/* #the-cap-and-the-dead-letter-stream */}
 

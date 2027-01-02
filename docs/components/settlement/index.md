@@ -20,7 +20,7 @@ The record stays unhandled, and the checkpoint stops in front of it while later 
 It is read again, with every record after it, when the shard's lease is next taken: after a restart or when another instance takes the shard over.
 That needs a store that keeps checkpoints across a restart, such as [`DynamoLeaseStore`](../leases/dynamo-lease-store.md); the default [`MemoryLeaseStore`](../leases/memory-lease-store.md) forgets them, and a restarted service opens each shard at the tip.
 Within one run the record does not come back.
-A registration that declares [`max_attempts`](./dead-letters.md) turns `retry` into a counted copy published back to the stream, as [`retry_after`](./retry-after.md) does after a delay.
+A registration that declares [`max_attempts`](./dead-letters.md) above one turns `retry` into a counted copy published back to the stream, as [`retry_after`](./retry-after.md) does after a delay.
 Delivery is at-least-once: a record handled after the held one is delivered again when the shard is read from the checkpoint.
 A [seek](../positions/seek.md) starts the checkpoint bookkeeping of the shards it moves afresh.
 In a [`TestApp`](api:ruststream::testing::TestApp) test the in-process transport consults no lease store, and a held record does not come back there either.

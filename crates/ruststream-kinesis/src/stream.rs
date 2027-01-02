@@ -533,8 +533,10 @@ where
     /// order either: the checkpoint stops at the record, the records behind it are still handled,
     /// and the shard is read again from it when its lease is next taken.
     ///
-    /// `max_attempts(n)` counts the first delivery, and under it `HandlerOutcome::retry()` becomes
-    /// a published copy as well, because only a copy carries the attempt count forward.
+    /// `max_attempts(n)` counts the first delivery, and with `n` above one
+    /// `HandlerOutcome::retry()` becomes a published copy as well, because only a copy carries the
+    /// attempt count forward. `max_attempts(1)`, or a `dead_letter(..)` on its own, allows one
+    /// attempt, and the first failure is the last.
     /// `dead_letter(name)` is the stream a spent record leaves for, payload and headers as it
     /// arrived; a cap declared without one checkpoints past the spent record, as `drop()` does.
     ///

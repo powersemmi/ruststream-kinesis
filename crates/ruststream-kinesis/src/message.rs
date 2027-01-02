@@ -236,8 +236,10 @@ pub(crate) struct Received {
 /// (checkpoints past it).
 ///
 /// In a handler, `HandlerOutcome::ack()` is the ack, `HandlerOutcome::drop()` the skip, and
-/// `HandlerOutcome::retry()` the requeue, unless the registration declares `max_attempts(..)` or
-/// a dead-letter stream: then the retry publishes a counted copy of the record back to its stream.
+/// `HandlerOutcome::retry()` the requeue, unless the registration caps the attempts. With
+/// `max_attempts(n)` above one the retry publishes a counted copy of the record back to its stream.
+/// `max_attempts(1)`, or a `dead_letter(..)` on its own, allows one attempt: the first failure goes
+/// to the dead-letter stream, or without one the checkpoint passes the record.
 pub struct KinesisMessage<Env = Rsk> {
     received: Received,
     body: Body,

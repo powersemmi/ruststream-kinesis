@@ -54,7 +54,7 @@ The delivery answers `AckError::Unsupported`, which the runtime logs as a warnin
 `ship` holds a shipment for an unknown carrier this way.
 The reader goes on: the shipments behind it are delivered and handled, and the checkpoint waits in front of the held one.
 Only its own shard waits; the checkpoints of the other shards move on.
-Under a cap declared at the mount site, `retry` publishes a copy instead ([Retries and dead-letter streams](retries.md)).
+Under a cap above one declared at the mount site, `retry` publishes a copy instead ([Retries and dead-letter streams](retries.md)).
 
 ## What is read again
 
