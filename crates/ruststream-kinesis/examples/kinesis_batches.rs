@@ -27,9 +27,12 @@ struct Refund {
 /// How long an unapproved refund waits before it is checked again.
 const RECHECK: Duration = Duration::from_secs(30);
 
+/// How long a short batch of orders waits for more.
+const FILL_WAIT: Duration = Duration::from_secs(1);
+
 // --8<-- [start:batches]
 /// Stores a batch of orders in one round-trip and settles the whole batch with one outcome.
-#[subscriber(KinesisStream::new("orders"))]
+#[subscriber(KinesisStream::new("orders").batch_wait(FILL_WAIT))]
 async fn digest(batch: &[Order]) -> HandlerOutcome {
     tracing::info!(count = batch.len(), "orders stored");
     HandlerOutcome::ack()

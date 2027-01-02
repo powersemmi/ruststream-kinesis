@@ -80,8 +80,10 @@ item's own documentation keeps the detail.
   an idle shard.
 - [create_if_missing][c-create-if-missing]: [`KinesisStream::create_if_missing`], a stream created
   when it is missing.
-- [KinesisSubscriberExt][c-subscriber-ext]: [`KinesisSubscriberExt`], the same settings on the
-  mount chain.
+- [batch_wait][c-batches]: [`KinesisStream::batch_wait`], how long a batch that is not full
+  waits for more records.
+- [KinesisSubscriberExt][c-subscriber-ext]: [`KinesisSubscriberExt`], `poll_interval` and
+  `create_if_missing` on the mount chain.
 - [Shards][c-shards]: a lease and a reader per shard, and a split's children after their parents.
 - [Batches][c-batches]: a slice handler over [`KinesisSubscriber`] batches.
 

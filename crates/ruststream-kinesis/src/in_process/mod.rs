@@ -123,6 +123,7 @@ impl Bus {
             LogDeliveries::open(self, stream),
             claim,
             envelope,
+            descriptor.batch_wait_value(),
         ))
     }
 

@@ -12,7 +12,7 @@ import TabItem from '@theme/TabItem';
 [`KinesisFanOut`](api:ruststream_kinesis::KinesisFanOut) describes one subscription as a registered enhanced fan-out consumer: the service pushes records to it as they arrive, over `SubscribeToShard`, with read throughput of its own.
 
 [`KinesisFanOut::new`](api:ruststream_kinesis::KinesisFanOut::new) takes the stream name and a [`ConsumerName`](api:ruststream_kinesis::ConsumerName).
-[`create_if_missing`](./create-if-missing.md) is the one optional setting, and an `envelope(..)` can be named as for [`KinesisStream`](./kinesis-stream.md).
+[`create_if_missing`](./create-if-missing.md) and [`batch_wait`](./batches.md) are the optional settings, and an `envelope(..)` can be named as for [`KinesisStream`](./kinesis-stream.md).
 The descriptor goes where a stream name goes: the first argument of `#[subscriber]`, or the first argument of [`subscriber(source, body)`](api:ruststream::runtime::subscriber) in the manual form.
 `start_at(..)` wraps it as it wraps any descriptor, and `handler.envelope(NoOp)` is the same mount-site step.
 The subscription's name is the stream, and the [AsyncAPI document](../asyncapi/channels.md) reports the channel under `x-ruststream-kinesis` with `stream`, `consumer`, `shardCount` (when the descriptor creates the stream) and `envelope` (when one is named).

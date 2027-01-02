@@ -65,7 +65,7 @@ Kinesis 允许每个分片[每秒五次 `GetRecords` 调用和每秒 2 MB](https
 </TabItem>
 </Tabs>
 
-接收切片的处理器是[批处理器](../components/subscriptions/batches.md)。应用用 `.batch(nonzero!(500))` 挂载 `count`，500 就成为它的读取者每次 `GetRecords` 调用的上限。因此一次读取取回的记录绝不会超过一批，而 Kinesis 把一次读取限制在 10 000 条记录以内。未满的批在它的第一条记录到达 50 毫秒后发出，所以流量很小的流也能很快投递它的记录。一批可以混有本实例持有的所有分片的记录。
+接收切片的处理器是[批处理器](../components/subscriptions/batches.md)。应用用 `.batch(nonzero!(500))` 挂载 `count`，500 就成为它的读取者每次 `GetRecords` 调用的上限。因此一次读取取回的记录绝不会超过一批，而 Kinesis 把一次读取限制在 10 000 条记录以内。未满的批在它的第一条记录到达 50 毫秒后发出，所以流量很小的流也能很快投递它的记录。描述符上的 [`batch_wait`](../components/subscriptions/batches.md) 可以指定其他的等待时间。一批可以混有本实例持有的所有分片的记录。
 
 批大小是延迟与读取额度之间的取舍。批小，读取就小，而每次读取都要占用分片每秒五次调用中的一次。`count` 用一个结果结算整批。返回 `Vec<HandlerOutcome>` 的处理器逐条结算每条记录，每条记录各自推进自己分片的检查点（[检查点与投递保证](checkpoints.md)）。
 

@@ -5,6 +5,7 @@ mod live;
 mod raw_message;
 
 mod asyncapi_kinesis;
+mod batch_wait_kinesis;
 mod conformance_kinesis;
 // The round trips run every built-in envelope, `Framed` over JSON and CBOR included.
 #[cfg(all(feature = "json", feature = "cbor"))]

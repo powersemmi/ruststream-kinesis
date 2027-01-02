@@ -60,10 +60,9 @@ const CHANNEL_CAPACITY: usize = 64;
 const DEFAULT_READ_LIMIT: i32 = 1000;
 /// The service's own cap on one read.
 const MAX_READ_LIMIT: i32 = 10_000;
-/// How long a partial batch waits for more records before it goes out. Chosen once here because
-/// the size is the mount site's and the deadline is the broker's; it is short next to the
-/// second the reader waits between reads of an idle shard.
-const BATCH_FILL_WINDOW: Duration = Duration::from_millis(50);
+/// How long a partial batch waits for more records when its descriptor names no wait. It is short
+/// next to the second the reader waits between reads of an idle shard.
+pub(crate) const BATCH_FILL_WINDOW: Duration = Duration::from_millis(50);
 
 /// A repositioning request delivered to one shard's reader.
 pub(crate) struct ShardSeek {
@@ -549,7 +548,8 @@ impl Stamped {
 /// against the shard's watermark, and a batch mount groups them: the size the mount site named
 /// becomes the `GetRecords` limit every reader asks with, so a read never fetches more than one
 /// batch's worth, and the batch itself is closed by that size or, when the shards had less to
-/// give, 50 ms after its first record. One batch mixes records from every shard this instance
+/// give, by the descriptor's [`batch_wait`](crate::KinesisStream::batch_wait) after its first
+/// record, 50 ms by default. One batch mixes records from every shard this instance
 /// holds, and each record settles on its own against its shard's checkpoint.
 ///
 /// A read the service throttles is not a delivery failure: the reader waits one
@@ -661,6 +661,7 @@ impl<Env: Envelope> KinesisSubscriber<Env> {
     ) -> Self {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let stream = descriptor.stream().to_owned();
+        let batch_wait = descriptor.batch_wait_value();
         let bus: SeekBus = Arc::new(SeekState::new(Arc::clone(core)));
         let limit = Arc::new(AtomicI32::new(DEFAULT_READ_LIMIT));
         let (reading, first_pass) = oneshot::channel();
@@ -691,7 +692,7 @@ impl<Env: Envelope> KinesisSubscriber<Env> {
                 deliveries: Deliveries::Shards(ShardDeliveries { rx, bus }),
                 envelope,
             })
-            .max_wait(BATCH_FILL_WINDOW),
+            .max_wait(batch_wait),
             _claim: claim,
         }
     }
@@ -704,6 +705,7 @@ impl<Env: Envelope> KinesisSubscriber<Env> {
         deliveries: LogDeliveries,
         claim: StreamClaim,
         envelope: Env,
+        batch_wait: Duration,
     ) -> Self {
         Self {
             stream,
@@ -712,7 +714,7 @@ impl<Env: Envelope> KinesisSubscriber<Env> {
                 deliveries: Deliveries::InProcess(deliveries),
                 envelope,
             })
-            .max_wait(BATCH_FILL_WINDOW),
+            .max_wait(batch_wait),
             _claim: claim,
         }
     }
@@ -787,7 +789,7 @@ impl std::fmt::Debug for ShardDeliveries {
 /// The mount site's batch size as a `GetRecords` limit.
 ///
 /// The service caps one read at 10000 records, so a larger batch is filled from several reads or
-/// closes short when [`BATCH_FILL_WINDOW`] elapses: a batch carrying fewer records than the size
+/// closes short when the descriptor's `batch_wait` elapses: a batch carrying fewer records than the size
 /// asked for is what the contract permits, one carrying more is not.
 fn read_limit(size: NonZeroUsize) -> i32 {
     i32::try_from(size.get())
