@@ -12,6 +12,8 @@
 
 #![cfg(feature = "dynamodb-lease")]
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishExt;
 use std::collections::HashMap;
 use std::pin::pin;
 use std::sync::Arc;
@@ -28,8 +30,8 @@ use aws_sdk_kinesis::primitives::Blob;
 use futures::StreamExt;
 
 use ruststream::{
-    AckError, Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle,
-    StartAt, Subscriber, SubscriptionSource,
+    AckError, Broker, ConnectedBroker, IncomingMessage, Settle, StartAt, Subscriber,
+    SubscriptionSource,
 };
 use ruststream_kinesis::{
     ConnectedKinesisBroker, DynamoLeaseStore, KinesisBroker, KinesisPosition, KinesisStream,
@@ -334,7 +336,9 @@ async fn a_subscription_records_its_progress_in_the_table() {
     let publisher = connected.publisher();
     for payload in [b"settled".as_slice(), b"left".as_slice()] {
         publisher
-            .publish(OutgoingMessage::new(&stream_name, payload), None)
+            .message(&raw(payload))
+            .to(&stream_name)
+            .publish()
             .await
             .expect("publish succeeds");
     }
@@ -743,7 +747,9 @@ async fn a_takeover_without_a_checkpoint_resumes_where_the_previous_owner_starte
     let publisher = first.publisher();
     for payload in [b"read".as_slice(), b"unread".as_slice()] {
         publisher
-            .publish(OutgoingMessage::new(&stream_name, payload), None)
+            .message(&raw(payload))
+            .to(&stream_name)
+            .publish()
             .await
             .expect("publish succeeds");
     }
@@ -782,10 +788,9 @@ async fn a_takeover_without_a_checkpoint_resumes_where_the_previous_owner_starte
 
     second
         .publisher()
-        .publish(
-            OutgoingMessage::new(&stream_name, b"after".as_slice()),
-            None,
-        )
+        .message(&raw(b"after"))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
     // The second instance takes the free shard at its next listing, within ten seconds.

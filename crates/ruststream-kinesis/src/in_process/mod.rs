@@ -38,7 +38,7 @@ pub(crate) use deliveries::{LogDeliveries, Release};
 pub(crate) use seek::LogSeeker;
 
 use crate::claim::StreamClaim;
-use crate::envelope::{Envelope, EnvelopeError, EnvelopeHeaders};
+use crate::envelope::{Envelope, EnvelopeError, EnvelopeHeaders, Framing, Wire, dispatch};
 use crate::error::KinesisError;
 use crate::message::PARTITION_KEY_HEADER;
 use crate::publisher::{KinesisPublishOptions, resolve_partition_key};
@@ -123,6 +123,7 @@ impl Bus {
             LogDeliveries::open(self, stream),
             claim,
             envelope,
+            descriptor.batch_wait_value(),
         ))
     }
 
@@ -138,18 +139,15 @@ impl Bus {
         msg: OutgoingFor<'msg, Take>,
         options: Option<&KinesisPublishOptions>,
         from_policy: Option<&str>,
-        envelope: &impl Envelope,
+        framing: Framing,
+        own: &impl Envelope,
     ) -> PublishOutcome<'msg, KinesisError, Take> {
         if let Err(error) = self.ensure_open() {
             return Err(PublishMessageError::with_message(error, msg));
         }
         let partition_key = resolve_partition_key(options, msg.headers(), from_policy);
         let (stream, payload, headers) = msg.into_parts();
-        let written =
-            write(envelope, &headers, payload).map_err(|source| KinesisError::Envelope {
-                stream: stream.to_owned(),
-                source,
-            })?;
+        let written = write_as(framing, own, stream, &headers, payload)?;
         Ok(self.append(stream, partition_key, written)?)
     }
 
@@ -161,17 +159,13 @@ impl Bus {
     pub(crate) fn inject(
         &self,
         message: OutgoingMessage<'_>,
+        framing: Framing,
         broker: &impl Envelope,
     ) -> Result<(), KinesisError> {
         self.ensure_open()?;
         let partition_key = resolve_partition_key(None, message.headers(), None);
         let (stream, payload, headers) = message.into_parts();
-        let written = write(broker, &headers, BytesMut::from(payload)).map_err(|source| {
-            KinesisError::Envelope {
-                stream: stream.to_owned(),
-                source,
-            }
-        })?;
+        let written = write_as(framing, broker, stream, &headers, BytesMut::from(payload))?;
         self.append(stream, partition_key, written)
     }
 
@@ -217,11 +211,28 @@ impl Bus {
     }
 }
 
-/// Refuses a stream name the service refuses: one to 128 characters, each a letter, a digit,
-/// `_`, `.` or `-`.
+/// [`write`] through the envelope `framing` names, the broker's own being `own`, as the service's
+/// publisher does.
+fn write_as(
+    framing: Framing,
+    own: &impl Envelope,
+    stream: &str,
+    headers: &HeaderMap,
+    payload: BytesMut,
+) -> Result<(Vec<u8>, ReadBack), KinesisError> {
+    dispatch!(
+        framing,
+        own,
+        envelope => write(envelope, headers, payload).map_err(|source| KinesisError::Envelope {
+            stream: stream.to_owned(),
+            source,
+        })
+    )
+}
+
 /// A record's data written in `envelope`, and what that envelope reads back from it.
 fn write(
-    envelope: &impl Envelope,
+    envelope: &(impl Wire + ?Sized),
     headers: &HeaderMap,
     payload: BytesMut,
 ) -> Result<(Vec<u8>, ReadBack), EnvelopeError> {
@@ -241,6 +252,8 @@ fn write(
     ))
 }
 
+/// Refuses a stream name the service refuses: one to 128 characters, each a letter, a digit,
+/// `_`, `.` or `-`.
 fn check_stream(stream: &str) -> Result<(), String> {
     if stream.is_empty() || stream.len() > MAX_STREAM_NAME {
         return Err(format!(

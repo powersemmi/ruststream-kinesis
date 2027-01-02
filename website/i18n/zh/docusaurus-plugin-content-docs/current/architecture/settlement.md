@@ -49,7 +49,8 @@ export const retries = {
 | `ack` | 已处理：没有更早的记录仍在运行时，检查点前移 |
 | `drop` | 已处理，与 `ack` 相同：检查点越过有毒的记录 |
 | `retry()` | 被拒绝（`AckError::Unsupported`）并记录日志：记录保持未处理并挡住检查点，下次获取该分片的租约时，从检查点重新读取该分片 |
-| 在 `max_attempts` 或死信流下的 `retry()` | 一个计数的副本发往流，原记录算作已处理 |
+| 在大于 1 的 `max_attempts` 下的 `retry()` | 一个计数的副本发往流，原记录算作已处理 |
+| 在 `max_attempts(1)` 下或只声明死信流时的 `retry()` | 只有一次尝试：记录发往死信流；没有死信流时记录算作已处理，检查点越过它 |
 | `retry_after(delay)` | 延迟结束后，一个计数的副本发往流，原记录算作已处理 |
 | 上限用尽 | 记录发往死信流；没有死信流时，记录算作已处理，检查点越过它 |
 | 关闭前没有结算 | 检查点保持原位，分片的下一个所有者会再次读取该记录 |
@@ -62,7 +63,7 @@ export const retries = {
 
 <Diagram name="retries" words={retries} />
 
-Kinesis 既不扣留记录，也不统计投递次数，所以这两件事都由运行时来做。`retry_after` 结果，以及声明了 [`max_attempts`](api:ruststream::runtime::RouterWith::max_attempts) 或 [`dead_letter`](api:ruststream::runtime::RouterWith::dead_letter) 死信流的注册上的 `retry()`，都走这条路径。尝试次数随副本的 `x-ruststream-retry-count` 消息头传递，第一次投递算作一次。
+Kinesis 既不扣留记录，也不统计投递次数，所以这两件事都由运行时来做。`retry_after` 结果，以及 [`max_attempts`](api:ruststream::runtime::RouterWith::max_attempts) 大于 1 的注册上的 `retry()`，都走这条路径。只声明了 [`dead_letter`](api:ruststream::runtime::RouterWith::dead_letter) 死信流时只有一次尝试，第一次 `retry()` 就把记录发往死信流。尝试次数随副本的 `x-ruststream-retry-count` 消息头传递，第一次投递算作一次。
 
 副本发往订阅读取的流，也就是 [`KinesisStream`](api:ruststream_kinesis::KinesisStream) 描述符报告的地址，因此注册无需指定目的地。副本落在最新处，位于其分区键选定的分片上，排在此后写入的记录之后。因此重试的记录会失去它与相邻记录之间的顺序。既没有上限也没有死信流的 `retry()` 同样保不住这一顺序：在分片被重新读取之前，它后面的记录就已经处理了。流的每个消费者都会收到副本，而不只是发起重试的那个。
 

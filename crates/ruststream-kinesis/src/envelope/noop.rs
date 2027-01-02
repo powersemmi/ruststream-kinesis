@@ -11,9 +11,11 @@ use super::{Body, Envelope, EnvelopeError, EnvelopeHeaders, MalformedHeaders};
 /// partition key, the sequence number and the shard as headers. It carries no other header. A
 /// publish that carries one fails with
 /// [`EnvelopeError::UnsupportedHeader`](super::EnvelopeError::UnsupportedHeader), naming the
-/// header and the stream: the record would otherwise lose it without a word. That includes the
-/// framework's attempt counter, so a registration that counts its attempts (`max_attempts(..)`)
-/// does not publish its copies through this envelope.
+/// header and the stream: the record would otherwise lose it without a word.
+///
+/// A retry copy and a dead letter leave as the payload alone, and get a new partition key. With no
+/// header to carry an attempt count, `max_attempts(n)` above one stops the service at startup;
+/// `max_attempts(1)` and `dead_letter(..)` work.
 ///
 /// # Examples
 ///
@@ -48,6 +50,7 @@ pub struct NoOp;
 
 impl Envelope for NoOp {
     const NAME: &'static str = "none";
+    const CARRIES_HEADERS: bool = false;
 
     fn seal(
         &self,

@@ -84,6 +84,7 @@ A handler over a slice is a [batch handler](../components/subscriptions/batches.
 The app mounts `count` with `.batch(nonzero!(500))`, and 500 becomes the limit of every `GetRecords` call of its readers.
 One read then never fetches more than one batch, and Kinesis caps a read at 10 000 records.
 A batch that is not full goes out 50 ms after its first record, so a quiet stream still delivers its records quickly.
+[`batch_wait`](../components/subscriptions/batches.md) on the descriptor names another wait.
 One batch can mix records of every shard the instance holds.
 
 The size is a trade between latency and the read budget.

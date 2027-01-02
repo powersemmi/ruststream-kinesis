@@ -11,6 +11,7 @@ pub(crate) mod reader;
 pub(crate) mod recordings;
 
 use std::future::{Future, ready};
+use std::time::Duration;
 
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::{Binding, Bindings};
@@ -22,13 +23,13 @@ use ruststream::{
 use serde::Serialize;
 
 use crate::broker::{ConnectedKinesisBroker, Link};
-use crate::envelope::{ChooseEnvelope, Envelope, Inherit};
+use crate::envelope::{ChooseEnvelope, Envelope, Framing, Inherit};
 use crate::error::{KinesisError, sdk_err};
 use crate::sealed::EnvelopedSource;
 use crate::stream::KinesisStream;
 #[cfg(feature = "asyncapi")]
 use crate::stream::{BINDING_KEY, EnvelopeBinding};
-use crate::subscriber::{KinesisSubscriber, ShardReader};
+use crate::subscriber::{BATCH_FILL_WINDOW, KinesisSubscriber, ShardReader};
 use reader::FanOutReader;
 
 /// The longest consumer name the service accepts.
@@ -162,6 +163,7 @@ impl ConsumerName {
 pub struct KinesisFanOut<Env = Inherit> {
     stream: String,
     consumer: ConsumerName,
+    batch_wait: Duration,
     create_shards: Option<i32>,
     envelope: Env,
 }
@@ -172,6 +174,7 @@ impl KinesisFanOut {
         Self {
             stream: stream.into(),
             consumer,
+            batch_wait: BATCH_FILL_WINDOW,
             create_shards: None,
             envelope: Inherit,
         }
@@ -226,9 +229,52 @@ impl<Env> KinesisFanOut<Env> {
         KinesisFanOut {
             stream: self.stream,
             consumer: self.consumer,
+            batch_wait: self.batch_wait,
             create_shards: self.create_shards,
             envelope,
         }
+    }
+
+    /// How long a batch that is not full waits for more records after its first one. Defaults to
+    /// 50 ms.
+    ///
+    /// A longer wait gives a quiet stream fuller batches, and [`Duration::ZERO`] takes what has
+    /// already arrived. A full batch goes out at once. It has no effect without a batch handler.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # mod demo {
+    /// use std::time::Duration;
+    ///
+    /// use ruststream_kinesis::prelude::*;
+    /// use schemars::JsonSchema;
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Deserialize, JsonSchema)]
+    /// struct Reading {
+    ///     celsius: f64,
+    /// }
+    ///
+    /// /// Stores readings, up to 500 at a time.
+    /// #[subscriber(KinesisFanOut::new("readings", ConsumerName::new("store"))
+    ///     .batch_wait(Duration::from_secs(1)))]
+    /// async fn store(readings: &[Reading]) -> HandlerOutcome {
+    ///     tracing::info!(count = readings.len(), "readings stored");
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// pub fn app() -> impl App {
+    ///     RustStream::new(AppInfo::new("readings", "0.1.0")).with_broker(KinesisBroker::new(), |b| {
+    ///         b.include(store.batch(nonzero!(500)))
+    ///     })
+    /// }
+    /// # }
+    /// # fn main() {}
+    /// ```
+    pub fn batch_wait(mut self, wait: Duration) -> Self {
+        self.batch_wait = wait;
+        self
     }
 
     /// Creates the stream with `shards` provisioned shards on subscribe when it does not exist
@@ -259,7 +305,7 @@ impl<Env> KinesisFanOut<Env> {
 
     /// The polling descriptor of the same stream: what the coordinator lists and leases by.
     fn polling_form(&self) -> KinesisStream {
-        let stream = KinesisStream::new(self.stream.clone());
+        let stream = KinesisStream::new(self.stream.clone()).batch_wait(self.batch_wait);
         match self.create_shards {
             Some(shards) => stream.create_if_missing(shards),
             None => stream,
@@ -417,10 +463,15 @@ impl<Env: Envelope> ConnectedKinesisBroker<Env> {
         } = descriptor;
         let envelope = envelope.choose(&self.envelope);
         let claim = self.streams.claim(&stream)?;
+        let framing = Framing::of::<Env, Named>(&envelope);
         let core = match &self.link {
             Link::Aws(core) => core,
             #[cfg(feature = "testing")]
-            Link::InProcess(bus) => return bus.subscribe(&polling, claim, envelope),
+            Link::InProcess(bus) => {
+                let subscriber = bus.subscribe(&polling, claim, envelope)?;
+                self.envelopes.record(&stream, framing);
+                return Ok(subscriber);
+            }
         };
         core.ensure_open()?;
         if let Some(shards) = polling.create_value() {
@@ -444,7 +495,9 @@ impl<Env: Envelope> ConnectedKinesisBroker<Env> {
         // A client of the subscription's own, so the shared HTTP/2 connection window of the
         // broker's client is not held up by a subscription whose handler is slow.
         let reader = ShardReader::FanOut(FanOutReader::new(core.client.detached(), consumer_arn));
-        Ok(KinesisSubscriber::open_with(core, polling, claim, envelope, reader).await)
+        let subscriber = KinesisSubscriber::open_with(core, polling, claim, envelope, reader).await;
+        self.envelopes.record(&stream, framing);
+        Ok(subscriber)
     }
 }
 

@@ -16,8 +16,8 @@ use aws_sdk_kinesis::primitives::Blob;
 use ruststream::asyncapi::{Binding, Bindings};
 use ruststream::runtime::{MapPublisher, PublishBuilder, PublishSink};
 use ruststream::{
-    HeaderMap, OutgoingFor, PairError, PublishMessageError, PublishOutcome, PublishPolicy,
-    Publisher, Take,
+    FromFramework, HeaderMap, OutgoingFor, PairError, PublishMessageError, PublishOutcome,
+    PublishPolicy, Publisher, Take,
 };
 #[cfg(feature = "asyncapi")]
 use serde::Serialize;
@@ -26,7 +26,8 @@ use serde::Serialize;
 use crate::stream::BINDING_KEY;
 
 use crate::broker::{ConnectedKinesisBroker, CoreCell, Link};
-use crate::envelope::{ChooseEnvelope, Envelope, EnvelopeHeaders, Inherit, Rsk};
+use crate::claim::ReadEnvelopes;
+use crate::envelope::{ChooseEnvelope, Envelope, EnvelopeHeaders, Framing, Inherit, Rsk, dispatch};
 use crate::error::{KinesisError, sdk_err};
 use crate::message::PARTITION_KEY_HEADER;
 #[cfg(feature = "asyncapi")]
@@ -145,6 +146,9 @@ pub struct KinesisPublisher<Env = Rsk> {
     partition_key: Option<Arc<str>>,
     /// The layout every record of this publisher is written in.
     envelope: Env,
+    /// The envelopes the broker's subscriptions read, for the policy that names no envelope:
+    /// such a publisher writes each stream the way it is read.
+    read: Option<Arc<ReadEnvelopes>>,
 }
 
 impl<Env> std::fmt::Debug for KinesisPublisher<Env> {
@@ -159,6 +163,7 @@ impl<Env: Envelope> KinesisPublisher<Env> {
             cell,
             partition_key: None,
             envelope,
+            read: None,
         }
     }
 
@@ -169,7 +174,21 @@ impl<Env: Envelope> KinesisPublisher<Env> {
             cell,
             partition_key,
             envelope,
+            read: None,
         }
+    }
+
+    /// Makes this publisher write each stream the way the subscriptions in `read` read it.
+    pub(crate) fn following(mut self, read: Arc<ReadEnvelopes>) -> Self {
+        self.read = Some(read);
+        self
+    }
+
+    /// The envelope this publisher writes `stream` in.
+    fn framing(&self, stream: &str) -> Framing {
+        self.read
+            .as_ref()
+            .map_or(Framing::Own, |read| read.envelope_of(stream))
     }
 
     /// What this publisher speaks over, once `connect` (or the harness) has filled the cell.
@@ -221,19 +240,31 @@ impl<Env: Envelope> Publisher for KinesisPublisher<Env> {
     /// [`KinesisPublishSteps`] is where a call site sets it.
     type Options = KinesisPublishOptions;
 
+    fn carries_headers(&self, destination: &str) -> bool {
+        self.framing(destination).carries_headers(&self.envelope)
+    }
+
     /// A publish refused before the record is built (no connection yet, or one already shut
     /// down) hands the message back. Once the envelope has sealed the buffer into the record's
     /// data, the client owns it, so a refusal from the envelope or the service carries none.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingFor<'msg, Take>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, KinesisError, Take> {
         let core = match self.link() {
             Ok(Link::Aws(core)) => core,
             #[cfg(feature = "testing")]
             Ok(Link::InProcess(bus)) => {
-                return bus.put(msg, options, self.partition_key.as_deref(), &self.envelope);
+                let framing = self.framing(msg.name());
+                return bus.put(
+                    msg,
+                    options,
+                    self.partition_key.as_deref(),
+                    framing,
+                    &self.envelope,
+                );
             }
             Err(error) => return Err(PublishMessageError::with_message(error, msg)),
         };
@@ -250,13 +281,15 @@ impl<Env: Envelope> Publisher for KinesisPublisher<Env> {
         // The stream name is the caller's string and outlives the message the record is built
         // from.
         let (stream, payload, headers) = msg.into_parts();
-        let data = self
-            .envelope
-            .seal(EnvelopeHeaders::new(&headers), payload)
-            .map_err(|source| KinesisError::Envelope {
+        let headers = EnvelopeHeaders::new(&headers);
+        let data = dispatch!(
+            self.framing(stream),
+            &self.envelope,
+            envelope => envelope.seal(headers, payload).map_err(|source| KinesisError::Envelope {
                 stream: stream.to_owned(),
                 source,
-            })?;
+            })
+        )?;
         Ok(core
             .client
             .with(Client::put_record)
@@ -537,7 +570,11 @@ where
         connected: &ConnectedKinesisBroker<Default>,
     ) -> impl Future<Output = Result<Self::Live, PairError>> {
         let key = self.key();
-        ready(Ok(connected.publisher_keyed(key, self.envelope)))
+        let mut publisher = connected.publisher_keyed(key, self.envelope);
+        if Env::declared().is_none() {
+            publisher = publisher.following(Arc::clone(&connected.envelopes));
+        }
+        ready(Ok(publisher))
     }
 
     #[cfg(feature = "asyncapi")]
@@ -564,7 +601,8 @@ where
 ///
 /// A retry copy keeps the partition key of the record it copies: the copy carries the delivery's
 /// `partition-key` header, and that header wins over the key named here, so on
-/// `.out_retry(policy)` this setting leaves the copy's key unchanged.
+/// `.out_retry(policy)` this setting leaves the copy's key unchanged. A copy written in
+/// [`NoOp`](crate::NoOp) leaves without the delivery's headers and takes the key named here.
 ///
 /// # Examples
 ///
@@ -707,9 +745,10 @@ where
 
 #[cfg(all(test, feature = "testing"))]
 mod tests {
-    use ruststream::runtime::PublishExt;
+    use crate::raw_message::raw;
+    use ruststream::runtime::{PublishError, PublishExt};
     use ruststream::testing::{InProcess, TestableBroker};
-    use ruststream::{HeaderMap, Outgoing, OutgoingMessage, Serialized};
+    use ruststream::{HeaderMap, Outgoing, Serialized};
 
     use super::*;
     use crate::{KinesisBroker, NoOp};
@@ -805,10 +844,10 @@ mod tests {
         headers.insert(PARTITION_KEY_HEADER, "by-hand");
         broker
             .publisher()
-            .publish(
-                OutgoingMessage::new("jobs", b"payload").with_headers(headers),
-                None,
-            )
+            .message(&raw(b"payload"))
+            .to("jobs")
+            .with_headers(headers)
+            .publish()
             .await
             .expect("the publish succeeds");
 
@@ -895,13 +934,13 @@ mod tests {
 
         let refused = broker
             .publisher()
-            .publish(
-                OutgoingMessage::new("jobs", b"payload").with_headers(headers),
-                None,
-            )
+            .message(&raw(b"payload"))
+            .to("jobs")
+            .with_headers(headers)
+            .publish()
             .await;
 
-        let Err(err) = refused else {
+        let Err(PublishError::Publish { source: err, .. }) = refused else {
             panic!("a header the envelope has no place for was published");
         };
         assert_eq!(

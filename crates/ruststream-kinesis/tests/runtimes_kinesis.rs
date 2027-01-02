@@ -8,12 +8,14 @@
 //! Start a stack with `just brokers-up`, then:
 //! `KINESIS_TEST_ENDPOINT=http://127.0.0.1:4566 cargo test --all-features -- --test-threads=1`.
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishExt;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_kinesis::client::Waiters;
-use ruststream::{Broker, ConnectedBroker, OutgoingMessage, Publisher};
+use ruststream::{Broker, ConnectedBroker};
 use ruststream_kinesis::KinesisBroker;
 use tokio::runtime;
 use tokio::sync::oneshot;
@@ -83,10 +85,12 @@ async fn a_publish_does_not_wait_for_a_busy_thread_that_published_before() {
             .build()
             .expect("the thread's runtime builds");
         runtime
-            .block_on(from_thread.publish(
-                OutgoingMessage::new(&thread_stream, b"from the thread".as_slice()),
-                None,
-            ))
+            .block_on(
+                from_thread
+                    .message(&raw(b"from the thread"))
+                    .to(&thread_stream)
+                    .publish(),
+            )
             .expect("the thread's publish succeeds");
         published.send(()).expect("the test waits for the thread");
         // The thread computes with its runtime still alive: nothing on that runtime is polled
@@ -102,10 +106,11 @@ async fn a_publish_does_not_wait_for_a_busy_thread_that_published_before() {
     let started = Instant::now();
     let outcome = tokio::time::timeout(
         PUBLISH_TIMEOUT,
-        connected.publisher().publish(
-            OutgoingMessage::new(&stream, b"from the broker's runtime".as_slice()),
-            None,
-        ),
+        connected
+            .publisher()
+            .message(&raw(b"from the broker's runtime"))
+            .to(&stream)
+            .publish(),
     )
     .await;
     let took = started.elapsed();
@@ -114,11 +119,10 @@ async fn a_publish_does_not_wait_for_a_busy_thread_that_published_before() {
         .expect("the join task runs")
         .expect("the thread finishes");
 
-    outcome
-        .unwrap_or_else(|_| {
-            panic!("the publish waited for the busy thread: no answer within {PUBLISH_TIMEOUT:?}")
-        })
-        .expect("the publish succeeds");
+    let Ok(sent) = outcome else {
+        panic!("the publish waited for the busy thread: no answer within {PUBLISH_TIMEOUT:?}")
+    };
+    sent.expect("the publish succeeds");
     eprintln!("publish from the broker's runtime took {took:?}");
     connected.shutdown().await.expect("shutdown succeeds");
 }

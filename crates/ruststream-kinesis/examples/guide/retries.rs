@@ -104,12 +104,17 @@ async fn review(refund: &Refund, ctx: &mut Context<'_>) -> HandlerOutcome {
 // --8<-- [start:app]
 #[ruststream::app]
 fn app() -> impl App<State = Clients> {
+    service(Clients::default())
+}
+
+// The clients are a parameter, so a test starts the same app with its own.
+fn service(clients: Clients) -> impl App<State = Clients> {
     let broker = KinesisBroker::new()
         .endpoint("http://localhost:4566")
         .region("us-east-1")
         .test_credentials();
     RustStream::new(AppInfo::new("refunds", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(clients))
         .with_broker(broker, |b| {
             // Five deliveries of one refund, the first included; then the dead-letter stream.
             b.include(process_refund)
@@ -152,7 +157,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_busy_processor_is_asked_again_after_the_backoff() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(1, false)).await?;
+        let tb = TestApp::start(service(with_processor(1, false))).await?;
         let mut key = HeaderMap::new();
         key.insert(PARTITION_KEY_HEADER, "card-4242");
 
@@ -187,7 +192,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_processor_sends_the_refund_to_review() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(0, true)).await?;
+        let tb = TestApp::start(service(with_processor(0, true))).await?;
 
         tb.broker::<KinesisBroker>()
             .message(&refund(2))

@@ -52,4 +52,4 @@ the default [`MemoryLeaseStore`](api:ruststream_kinesis::MemoryLeaseStore) every
 own leases, so each one reads every shard.
 
 A [batch handler](path.md) takes up to the size the mount site names, or what arrived within
-50 milliseconds of the batch's first record, so a batch is often smaller than that size.
+the subscription's `batch_wait`, 50 milliseconds by default, of the batch's first record, so a batch is often smaller than that size.

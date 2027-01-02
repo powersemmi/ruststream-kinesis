@@ -20,13 +20,18 @@ The crate ships three:
 |---|---|---|
 | [`Rsk`](api:ruststream_kinesis::envelope::Rsk), the default | the payload, with a binary header block in front of it when there are headers | every release of this crate |
 | [`Framed`](api:ruststream_kinesis::envelope::Framed) | one document of a RustStream codec: `headers` and `payload` | any consumer with a JSON, CBOR or msgpack library |
-| [`NoOp`](api:ruststream_kinesis::envelope::NoOp) | the payload alone | any consumer |
+| [`NoOp`](api:ruststream_kinesis::envelope::NoOp), [without headers](without-headers.md) | the payload alone | any consumer |
 
 The envelope is chosen the way a codec is, and the most specific choice wins.
 [`KinesisBroker::envelope`](api:ruststream_kinesis::KinesisBroker::envelope) sets the broker's.
 A subscription overrides it with `.envelope(..)` after the handler at the mount site, or on its [`KinesisStream`](api:ruststream_kinesis::KinesisStream) on the manual path.
 A publish position overrides it on its policy: `Publish::default().envelope(..)`.
 The choice is a type, so it costs nothing per record.
+
+A publish position that names no envelope, and the default publisher, write a stream in the envelope the subscription of this broker reads it in, and any other stream in the broker's.
+This covers what this process reads: a stream that another service reads in another envelope takes it from the policy.
+This holds for [an envelope of your own](#an-envelope-of-your-own) too: a retry copy, a dead letter and a reply are written with the subscription's value of it, also where the broker has an envelope of the same type with another value.
+[`broker.publisher()`](api:ruststream_kinesis::KinesisBroker::publisher) always writes the broker's envelope.
 
 A delivery finds its payload when it is made and reads the headers only when something asks for them.
 A handler that reads no header never reads the header block.
@@ -60,21 +65,19 @@ A JSON payload is read where it lies in the record.
 A base64 payload and a CBOR or msgpack byte string are decoded into a buffer of the delivery's own: one allocation per record that the binary envelope does not make.
 The generated AsyncAPI document reports the envelope and the media type of its document beside the broker, the subscription or the policy that names it.
 
-## No envelope
-
-The record's data is the payload, byte for byte: what a Firehose delivery stream, a Lambda or a service in another language reads.
-A delivery carries the partition key, the [sequence number and the shard](headers.md) and no other header.
-A publish that carries another header fails with [`KinesisError::Envelope`](api:ruststream_kinesis::KinesisError::Envelope), which names the header and the stream.
-That includes the attempt counter of `max_attempts(..)`, so a registration that counts its attempts does not publish its copies through this envelope.
-
 ## An envelope of your own
 
 A layout another system already writes is an [`Envelope`](api:ruststream_kinesis::envelope::Envelope) of the service.
 `seal` writes a record, `body` finds the payload in one, and `read_headers` reads its headers on the first request.
+A layout with no room for headers sets `CARRIES_HEADERS` to `false`, and then behaves as [`NoOp`](without-headers.md) does.
+An envelope that keeps only some headers must keep `x-ruststream-retry-count` too.
+Kinesis counts no deliveries, so without that header a cap on retries never acts, for `retry` and `retry_after` alike.
+Writing a stream that a subscription reads in such an envelope costs the default publisher one shared lock and one indirect call for each record.
+What `seal` refuses is not written: the publish fails with the envelope's error.
 
 ## Testing
 
-The harness's [`TestApp`](../testing/index.md) writes a record the way the broker's envelope writes it.
+The harness's [`TestApp`](../testing/index.md) writes a record into a stream in the envelope its subscription reads it in, a service's own included, and into any other stream in the broker's.
 It knows `KinesisBroker` in the default envelope and in `NoOp`, and in `Framed` over each codec whose feature the crate has on (`json`, `cbor`, `msgpack`).
 A test of a broker in an envelope of the service's own registers that broker once: `ruststream::register_testable_broker!(KinesisBroker<TenantLine>);`.
 
@@ -114,25 +117,6 @@ The order and its receipt both travel as JSON documents, the tenant header insid
 <TabItem value="manual" label="Manual">
 
 ```rust reference="examples/manual/kinesis_context_envelope_framed.rs#framed"
-```
-
-</TabItem>
-</Tabs>
-
-### No envelope
-
-A browser SDK writes each click as a plain JSON record.
-
-<Tabs groupId="api">
-<TabItem value="macros" label="Macros">
-
-```rust reference="examples/kinesis_context_envelope_noop.rs#noop"
-```
-
-</TabItem>
-<TabItem value="manual" label="Manual">
-
-```rust reference="examples/manual/kinesis_context_envelope_noop.rs#noop"
 ```
 
 </TabItem>

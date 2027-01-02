@@ -27,6 +27,7 @@ use ruststream::conformance::message_shape::{self, OptionCases};
 use ruststream::conformance::{capabilities, lifecycle, retry, settlement};
 use ruststream::testing::Backlog;
 use ruststream::{IncomingMessage, Name, StartAt};
+use ruststream_kinesis::envelope::NoOp;
 use ruststream_kinesis::{
     ConnectedKinesisBroker, ConsumerName, KinesisBroker, KinesisFanOut, KinesisMessage,
     KinesisPosition, KinesisPublish, KinesisPublishOptions, KinesisStream, LeaseStore,
@@ -131,6 +132,31 @@ async fn in_process_passes_lifecycle() {
         |name| KinesisStream::new(name),
         |connected| connected.publisher(),
     )
+    .await;
+}
+
+/// The same ladder where the record is the payload alone: the headers are refused, not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_noop_passes_lifecycle() {
+    harness::lifecycle(
+        || InProcessBroker::new(KinesisBroker::new().envelope(NoOp)),
+        |name| KinesisStream::new(name),
+        |connected| connected.publisher(),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kinesis_broker_noop_passes_lifecycle() {
+    let Some(endpoint) = test_endpoint() else {
+        return;
+    };
+    let streams = live::Streams::default();
+    Box::pin(harness::lifecycle(
+        move || live_broker(&endpoint).envelope(NoOp),
+        |name| from_horizon(&streams.own(name)),
+        |connected| connected.publisher(),
+    ))
     .await;
 }
 
@@ -476,6 +502,16 @@ fn fan_out_at_checkpoint(name: &str) -> KinesisFanOut {
 async fn in_process_fan_out_passes_lifecycle() {
     harness::lifecycle(
         in_process,
+        |name| KinesisFanOut::new(name, ConsumerName::new(CONSUMER)),
+        |connected| connected.publisher(),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_noop_fan_out_passes_lifecycle() {
+    harness::lifecycle(
+        || InProcessBroker::new(KinesisBroker::new().envelope(NoOp)),
         |name| KinesisFanOut::new(name, ConsumerName::new(CONSUMER)),
         |connected| connected.publisher(),
     )

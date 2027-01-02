@@ -55,7 +55,8 @@ moves the checkpoint, and the store takes the write only while this instance hol
 | `ack` | Handled: the checkpoint moves when no earlier record is still running |
 | `drop` | Handled, as for `ack`: the checkpoint passes a poison record |
 | `retry()` | Refused (`AckError::Unsupported`) and logged: the record stays unhandled and holds the checkpoint, and the shard is read again from it when its lease is next taken |
-| `retry()` under `max_attempts` or a dead-letter stream | A counted copy goes to the stream, and the original is handled |
+| `retry()` under `max_attempts` above one | A counted copy goes to the stream, and the original is handled |
+| `retry()` under `max_attempts(1)` or a dead-letter stream alone | One attempt: the record goes to the dead-letter stream, or without one it is handled and the checkpoint passes it |
 | `retry_after(delay)` | A counted copy goes to the stream once the delay is over, and the original is handled |
 | The cap is spent | The record goes to the dead-letter stream, or without one it is handled and the checkpoint passes it |
 | No settlement before shutdown | The checkpoint stays where it is, and the shard's next owner reads the record again |
@@ -74,9 +75,10 @@ settled, and its children start after that.
 <Diagram name="retries" words={retries} />
 
 Kinesis holds no record back and counts no deliveries, so the runtime does both. A `retry_after`
-outcome, and a `retry()` on a registration that declares
-[`max_attempts`](api:ruststream::runtime::RouterWith::max_attempts) or a
-[`dead_letter`](api:ruststream::runtime::RouterWith::dead_letter) stream, take this path. The
+outcome, and a `retry()` on a registration whose
+[`max_attempts`](api:ruststream::runtime::RouterWith::max_attempts) is above one, take this path. A
+[`dead_letter`](api:ruststream::runtime::RouterWith::dead_letter) stream on its own allows one
+attempt, so the first `retry()` sends the record there. The
 attempt count travels in the copy's `x-ruststream-retry-count` header, and the first delivery
 counts as one.
 

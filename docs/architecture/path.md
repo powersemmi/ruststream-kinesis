@@ -19,7 +19,7 @@ export const words = {
   "ack": ["ack", "checkpoint if contiguous"],
   "batchReceive": ["GetRecords", "limit n, up to 10,000"],
   "batchChannel": ["Channel", "64 deliveries"],
-  "batchMessages": ["A batch", "n records, or 50 ms"],
+  "batchMessages": ["A batch", "n records, or batch_wait"],
   "batchHandler": ["Batch handler", "one call per batch"],
   "batchAck": ["Each element", "settles on its own"],
   "batch": "records"
@@ -46,8 +46,8 @@ sent: if the subscription [repositions](kinesis/reading.md) while the read is in
 are dropped on their way out of the channel and are never handed to a handler.
 
 A batch subscription makes its batch size the limit of every read, capped at the 10,000 a read can
-return. The batch closes when it holds that many records, or 50 milliseconds after its first
-record, so a batch is often smaller than the size. A batch may hold records of several shards.
+return. The batch closes when it holds that many records, or when the subscription's `batch_wait`,
+50 milliseconds by default, has passed since its first record, so a batch is often smaller than the size. A batch may hold records of several shards.
 Every element settles on its own, with its own checkpoint.
 
 A reply is encoded into a buffer the dispatch loop reuses. The partition key comes from the publish

@@ -121,13 +121,14 @@ struct Order {
 mod tests {
     use std::error::Error;
 
+    use ruststream::HeaderMap;
+    use ruststream::runtime::PublishExt;
     use ruststream::testing::{InProcess, TestApp};
-    use ruststream::{HeaderMap, OutgoingMessage, Publisher};
     use ruststream_kinesis::prelude::*;
 
     use super::{Order, TenantLine, app};
 
-    /// A record exactly as the legacy producer writes it.
+    /// Bytes for the publisher to carry as the payload.
     #[derive(Outgoing, Serialized)]
     #[outgoing(name = "orders")]
     struct Legacy(Vec<u8>);
@@ -135,8 +136,13 @@ mod tests {
     #[tokio::test]
     async fn the_tenant_line_reaches_the_handler_as_a_header() -> Result<(), Box<dyn Error>> {
         let tb = TestApp::start(app()).await?;
+        // The harness writes the record in the subscription's envelope, so the tenant header
+        // becomes the line the legacy producer writes.
+        let mut headers = HeaderMap::new();
+        headers.insert("tenant", "acme");
         tb.broker::<KinesisBroker>()
-            .message(&Legacy(b"tenant=acme\n{\"id\":7}".to_vec()))
+            .message(&Order { id: 7 })
+            .with_headers(headers)
             .publish()
             .await?;
 
@@ -181,8 +187,11 @@ mod tests {
             if let Some(tenant) = tenant {
                 headers.insert("tenant", tenant);
             }
-            let message = OutgoingMessage::new("orders", payload).with_headers(headers);
-            let sent = publisher.publish(message, None).await;
+            let sent = publisher
+                .message(&Legacy(payload.to_vec()))
+                .with_headers(headers)
+                .publish()
+                .await;
             assert_eq!(
                 sent.is_ok(),
                 accepted,

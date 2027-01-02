@@ -10,20 +10,23 @@
 //! Start one with `just brokers-up`, then:
 //! `KINESIS_TEST_ENDPOINT=http://127.0.0.1:4566 cargo test --all-features -- --test-threads=1`.
 
+use crate::raw_message::raw;
+use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use tokio::runtime;
 use tokio::sync::Notify;
 
-use ruststream::runtime::PublishExt;
+use ruststream::nonzero;
+use ruststream::runtime::{PublishError, PublishExt};
 use ruststream::{
-    AckError, Broker, ConnectedBroker, HeaderMap, IncomingMessage, Outgoing, OutgoingMessage,
-    PublishPolicy, Publisher, Serialized, Settle, StartAt, Subscriber, SubscriptionSource,
+    AckError, BatchStream, BatchSubscriber, Broker, ConnectedBroker, HeaderMap, IncomingMessage,
+    Outgoing, PublishPolicy, Serialized, Settle, StartAt, Subscriber, SubscriptionSource,
 };
 use ruststream_kinesis::{
     ConnectedKinesisBroker, KinesisBroker, KinesisError, KinesisPosition, KinesisPublish,
@@ -176,10 +179,10 @@ async fn roundtrip_preserves_payload_headers_and_partition_key() {
     headers.insert(PARTITION_KEY_HEADER, "user-42");
     let publisher = connected.publisher();
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"{\"id\":1}".as_slice()).with_headers(headers),
-            None,
-        )
+        .message(&raw(b"{\"id\":1}"))
+        .to(&stream_name)
+        .with_headers(headers)
+        .publish()
         .await
         .expect("publish succeeds");
 
@@ -199,6 +202,54 @@ async fn roundtrip_preserves_payload_headers_and_partition_key() {
     assert_eq!(message.partition_key(), Some(b"user-42".as_slice()));
     assert!(message.headers().get_str(SEQUENCE_HEADER).is_some());
     message.ack().await.expect("ack succeeds");
+
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// The wait a descriptor names is the one the service's subscription closes a short batch after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_batch_waits_as_long_as_its_descriptor_says() {
+    const WAIT: Duration = Duration::from_secs(3);
+    let Some(endpoint) = test_endpoint() else {
+        return;
+    };
+    let connected = connect(&endpoint).await;
+
+    let streams = live::Streams::default();
+    let stream_name = streams.own(unique("batch-wait"));
+    let mut subscriber = from_horizon(&stream_name)
+        .map_inner(|stream| stream.batch_wait(WAIT))
+        .subscribe(&connected)
+        .await
+        .expect("subscription opens");
+
+    let published = Instant::now();
+    connected
+        .publisher()
+        .message(&raw(b"1"))
+        .to(&stream_name)
+        .publish()
+        .await
+        .expect("publish succeeds");
+
+    let mut batches = pin!(subscriber.batches(nonzero!(10)));
+    let mut batch = Vec::new();
+    tokio::time::timeout(
+        RECV_TIMEOUT,
+        poll_fn(|cx| batches.as_mut().poll_fill(cx, &mut batch)),
+    )
+    .await
+    .expect("a batch arrives")
+    .expect("stream is open")
+    .expect("batch is ok");
+    assert!(
+        published.elapsed() >= WAIT,
+        "the batch went out after {:?}",
+        published.elapsed()
+    );
+    for message in batch {
+        message.ack().await.expect("ack succeeds");
+    }
 
     connected.shutdown().await.expect("shutdown succeeds");
 }
@@ -237,10 +288,9 @@ async fn a_subscription_opened_from_another_runtime_outlives_it() {
 
     connected
         .publisher()
-        .publish(
-            OutgoingMessage::new(&stream_name, b"after".as_slice()),
-            None,
-        )
+        .message(&raw(b"after"))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
 
@@ -321,7 +371,9 @@ async fn checkpoints_resume_where_acknowledgement_stopped() {
             .expect("subscription opens");
         for payload in [b"one".as_slice(), b"two".as_slice()] {
             publisher
-                .publish(OutgoingMessage::new(&stream_name, payload), None)
+                .message(&raw(payload))
+                .to(&stream_name)
+                .publish()
                 .await
                 .expect("publish succeeds");
         }
@@ -345,10 +397,9 @@ async fn checkpoints_resume_where_acknowledgement_stopped() {
     // position forced, the shard resumes from its checkpoint and the acknowledged records
     // stay consumed.
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"three".as_slice()),
-            None,
-        )
+        .message(&raw(b"three"))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
     let mut subscriber = source(&stream_name)
@@ -392,7 +443,9 @@ async fn an_unacknowledged_record_replays_on_the_next_lease() {
             b"after".as_slice(),
         ] {
             publisher
-                .publish(OutgoingMessage::new(&stream_name, payload), None)
+                .message(&raw(payload))
+                .to(&stream_name)
+                .publish()
                 .await
                 .expect("publish succeeds");
         }
@@ -464,7 +517,9 @@ async fn a_dropped_record_is_retired_and_never_comes_back() {
             .expect("subscription opens");
         for payload in [b"poison".as_slice(), b"sound".as_slice()] {
             publisher
-                .publish(OutgoingMessage::new(&stream_name, payload), None)
+                .message(&raw(payload))
+                .to(&stream_name)
+                .publish()
                 .await
                 .expect("publish succeeds");
         }
@@ -490,10 +545,9 @@ async fn a_dropped_record_is_retired_and_never_comes_back() {
     // The checkpoint passed the dropped record, so the next lease starts after it: the only
     // record left to deliver is the one published now.
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"later".as_slice()),
-            None,
-        )
+        .message(&raw(b"later"))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
     let mut subscriber = source(&stream_name)
@@ -538,10 +592,9 @@ async fn a_kpl_aggregated_record_is_refused_and_the_shard_reads_on() {
 
     let publisher = connected.publisher();
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, KPL_AGGREGATE.as_slice()),
-            None,
-        )
+        .message(&raw(KPL_AGGREGATE))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
 
@@ -557,10 +610,9 @@ async fn a_kpl_aggregated_record_is_refused_and_the_shard_reads_on() {
     );
 
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"plain".as_slice()),
-            None,
-        )
+        .message(&raw(b"plain"))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
     let delivered = tokio::time::timeout(RECV_TIMEOUT, stream.next())
@@ -586,10 +638,16 @@ async fn a_publish_to_a_missing_stream_names_the_stream() {
     let missing = streams.own(unique("absent-publish"));
     let failure = connected
         .publisher()
-        .publish(OutgoingMessage::new(&missing, b"nowhere".as_slice()), None)
+        .message(&raw(b"nowhere"))
+        .to(&missing)
+        .publish()
         .await
         .expect_err("a stream that was never created cannot take a record");
-    let KinesisError::Publish { stream, source } = failure.error() else {
+    let PublishError::Publish {
+        source: KinesisError::Publish { stream, source },
+        ..
+    } = &failure
+    else {
         panic!("expected a publish failure, got {failure:?}")
     };
     assert_eq!(stream, &missing);
@@ -675,7 +733,9 @@ async fn a_second_subscription_to_one_stream_is_refused_when_it_opens() {
         .expect("a broker with its own lease store reads the stream too");
     connected
         .publisher()
-        .publish(OutgoingMessage::new(&stream_name, b"both".as_slice()), None)
+        .message(&raw(b"both"))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
     for subscriber in [&mut first, &mut second] {
@@ -726,18 +786,16 @@ async fn the_policy_key_and_the_spreading_fallback_reach_the_record() {
         .await
         .expect("the policy pairs with the connected broker");
     from_policy
-        .publish(
-            OutgoingMessage::new(&stream_name, b"policy".as_slice()),
-            None,
-        )
+        .message(&raw(b"policy"))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
     connected
         .publisher()
-        .publish(
-            OutgoingMessage::new(&stream_name, b"spread".as_slice()),
-            None,
-        )
+        .message(&raw(b"spread"))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
 

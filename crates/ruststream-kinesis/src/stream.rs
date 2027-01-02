@@ -25,7 +25,7 @@ use crate::broker::ConnectedKinesisBroker;
 use crate::envelope::{ChooseEnvelope, Envelope, Inherit};
 use crate::error::KinesisError;
 use crate::sealed::EnvelopedSource;
-use crate::subscriber::KinesisSubscriber;
+use crate::subscriber::{BATCH_FILL_WINDOW, KinesisSubscriber};
 
 /// A subscription descriptor for one Kinesis stream.
 ///
@@ -100,6 +100,7 @@ use crate::subscriber::KinesisSubscriber;
 pub struct KinesisStream<Env = Inherit> {
     stream: String,
     poll_interval: Duration,
+    batch_wait: Duration,
     create_shards: Option<i32>,
     envelope: Env,
 }
@@ -116,6 +117,7 @@ impl KinesisStream {
             // The service recommends waiting a second between reads to stay within the
             // per-shard budget.
             poll_interval: Duration::from_secs(1),
+            batch_wait: BATCH_FILL_WINDOW,
             create_shards: None,
             envelope: Inherit,
         }
@@ -175,6 +177,7 @@ impl<Env> KinesisStream<Env> {
         KinesisStream {
             stream: self.stream,
             poll_interval: self.poll_interval,
+            batch_wait: self.batch_wait,
             create_shards: self.create_shards,
             envelope,
         }
@@ -185,6 +188,7 @@ impl<Env> KinesisStream<Env> {
         let Self {
             stream,
             poll_interval,
+            batch_wait,
             create_shards,
             envelope,
         } = self;
@@ -192,6 +196,7 @@ impl<Env> KinesisStream<Env> {
             KinesisStream {
                 stream,
                 poll_interval,
+                batch_wait,
                 create_shards,
                 envelope: Inherit,
             },
@@ -203,6 +208,48 @@ impl<Env> KinesisStream<Env> {
     /// recommendation; lower values spend the 5-reads-per-second budget faster.
     pub fn poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
+        self
+    }
+
+    /// How long a batch that is not full waits for more records after its first one. Defaults to
+    /// 50 ms.
+    ///
+    /// A longer wait gives a quiet stream fuller batches, and [`Duration::ZERO`] takes what has
+    /// already arrived. A full batch goes out at once. It has no effect without a batch handler.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # mod demo {
+    /// use std::time::Duration;
+    ///
+    /// use ruststream_kinesis::prelude::*;
+    /// use schemars::JsonSchema;
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Deserialize, JsonSchema)]
+    /// struct Reading {
+    ///     celsius: f64,
+    /// }
+    ///
+    /// /// Stores readings, up to 500 at a time.
+    /// #[subscriber(KinesisStream::new("readings")
+    ///     .batch_wait(Duration::from_secs(1)))]
+    /// async fn store(readings: &[Reading]) -> HandlerOutcome {
+    ///     tracing::info!(count = readings.len(), "readings stored");
+    ///     HandlerOutcome::ack()
+    /// }
+    ///
+    /// pub fn app() -> impl App {
+    ///     RustStream::new(AppInfo::new("readings", "0.1.0")).with_broker(KinesisBroker::new(), |b| {
+    ///         b.include(store.batch(nonzero!(500)))
+    ///     })
+    /// }
+    /// # }
+    /// # fn main() {}
+    /// ```
+    pub fn batch_wait(mut self, wait: Duration) -> Self {
+        self.batch_wait = wait;
         self
     }
 
@@ -225,6 +272,10 @@ impl<Env> KinesisStream<Env> {
 
     pub(crate) fn poll_value(&self) -> Duration {
         self.poll_interval
+    }
+
+    pub(crate) fn batch_wait_value(&self) -> Duration {
+        self.batch_wait
     }
 
     pub(crate) fn create_value(&self) -> Option<i32> {
@@ -526,14 +577,17 @@ where
     /// The stream this descriptor names, which is where a deferred copy and a spent delivery of
     /// this registration are published.
     ///
-    /// The copy keeps the record's partition key and lands on that key's shard, at the tip rather
-    /// than in the place the original held, so a deferred record loses its position in the
-    /// stream's order. `HandlerOutcome::retry()` with neither a cap nor a dead-letter stream does
-    /// not keep that order either: the checkpoint stops at the record, the records behind it are
-    /// still handled, and the shard is read again from it when its lease is next taken.
+    /// The copy keeps the record's partition key and lands on that key's shard (over
+    /// [`NoOp`](crate::envelope::NoOp) it gets a new key), at the tip rather than in the place the
+    /// original held, so a deferred record loses its position in the stream's order.
+    /// `HandlerOutcome::retry()` with neither a cap nor a dead-letter stream does not keep that
+    /// order either: the checkpoint stops at the record, the records behind it are still handled,
+    /// and the shard is read again from it when its lease is next taken.
     ///
-    /// `max_attempts(n)` counts the first delivery, and under it `HandlerOutcome::retry()` becomes
-    /// a published copy as well, because only a copy carries the attempt count forward.
+    /// `max_attempts(n)` counts the first delivery, and with `n` above one
+    /// `HandlerOutcome::retry()` becomes a published copy as well, because only a copy carries the
+    /// attempt count forward. `max_attempts(1)`, or a `dead_letter(..)` on its own, allows one
+    /// attempt, and the first failure is the last.
     /// `dead_letter(name)` is the stream a spent record leaves for, payload and headers as it
     /// arrived; a cap declared without one checkpoints past the spent record, as `drop()` does.
     ///

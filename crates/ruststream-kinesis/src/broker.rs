@@ -34,7 +34,7 @@ use ruststream::{OutgoingMessage, RawMessage};
 use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
-use crate::claim::ReadStreams;
+use crate::claim::{ReadEnvelopes, ReadStreams};
 use crate::clients::{Overrides, RuntimeClients};
 #[cfg(all(
     feature = "testing",
@@ -43,7 +43,7 @@ use crate::clients::{Overrides, RuntimeClients};
 use crate::envelope::Framed;
 #[cfg(feature = "testing")]
 use crate::envelope::NoOp;
-use crate::envelope::{ChooseEnvelope, Envelope, Rsk};
+use crate::envelope::{ChooseEnvelope, Envelope, Framing, Rsk};
 use crate::error::{KinesisError, sdk_err};
 #[cfg(feature = "testing")]
 use crate::in_process::Bus;
@@ -432,6 +432,7 @@ impl<Env: Envelope> Broker for KinesisBroker<Env> {
             link,
             cell: self.cell,
             streams: Arc::default(),
+            envelopes: Arc::default(),
             envelope: self.envelope,
         })
     }
@@ -529,6 +530,7 @@ impl<Env: Envelope> InProcess for KinesisBroker<Env> {
             link,
             cell: self.cell,
             streams: Arc::default(),
+            envelopes: Arc::default(),
             envelope: self.envelope,
         })
     }
@@ -553,6 +555,8 @@ pub struct ConnectedKinesisBroker<Env = Rsk> {
     cell: CoreCell,
     /// The streams this broker has an open subscription to: it reads each of them once.
     pub(crate) streams: Arc<ReadStreams>,
+    /// The envelope each of them is read in, which the default publisher writes by.
+    pub(crate) envelopes: Arc<ReadEnvelopes>,
     /// The broker's envelope, for the descriptors and policies that name none.
     pub(crate) envelope: Env,
 }
@@ -597,10 +601,15 @@ impl<Env: Envelope> ConnectedKinesisBroker<Env> {
         let envelope = named.choose(&self.envelope);
         descriptor.validate()?;
         let claim = self.streams.claim(descriptor.stream())?;
+        let framing = Framing::of::<Env, Named>(&envelope);
         let core = match &self.link {
             Link::Aws(core) => core,
             #[cfg(feature = "testing")]
-            Link::InProcess(bus) => return bus.subscribe(&descriptor, claim, envelope),
+            Link::InProcess(bus) => {
+                let subscriber = bus.subscribe(&descriptor, claim, envelope)?;
+                self.envelopes.record(descriptor.stream(), framing);
+                return Ok(subscriber);
+            }
         };
         core.ensure_open()?;
         if let Some(shards) = descriptor.create_value() {
@@ -608,7 +617,10 @@ impl<Env: Envelope> ConnectedKinesisBroker<Env> {
         } else {
             Self::require_stream(core, descriptor.stream()).await?;
         }
-        Ok(KinesisSubscriber::open(core, descriptor, claim, envelope).await)
+        let stream = descriptor.stream().to_owned();
+        let subscriber = KinesisSubscriber::open(core, descriptor, claim, envelope).await;
+        self.envelopes.record(&stream, framing);
+        Ok(subscriber)
     }
 
     /// Refuses a stream the service does not have, before the subscription exists.
@@ -702,7 +714,7 @@ impl<Env: Envelope> Subscribe for ConnectedKinesisBroker<Env> {
     /// A copy reaches the subscription from the tip, so a service that defers a record gets it
     /// back at the end of the stream rather than in place. Ordering against the records already
     /// in the stream is not preserved; the copy keeps the record's partition key, so it lands on
-    /// that key's shard.
+    /// that key's shard, except over [`NoOp`](crate::envelope::NoOp).
     type Copies = AddressedCopies;
 
     async fn subscribe(&self, name: &str) -> Result<Self::Subscriber, Self::Error> {
@@ -734,7 +746,9 @@ impl<Env: Envelope> TestableBroker for ConnectedKinesisBroker<Env> {
 
     fn inject(&self, message: OutgoingMessage<'_>) {
         let stream = message.name().to_owned();
-        if let Err(err) = self.bus("inject").inject(message, &self.envelope) {
+        // A record from outside is written the way the stream is read.
+        let framing = self.envelopes.envelope_of(&stream);
+        if let Err(err) = self.bus("inject").inject(message, framing, &self.envelope) {
             panic!("the injected record to {stream:?} is not one the service takes: {err}");
         }
     }

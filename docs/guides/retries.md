@@ -41,7 +41,7 @@ The processor refuses a refund in three ways, and each needs a different outcome
 The copy carries the retry-count header ([`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER)), raised by one.
 The copy waits in the service's memory, so it is at-most-once: a process that stops before the delay ends loses it, and the original is already behind the checkpoint.
 
-[`retry`](api:ruststream::runtime::HandlerOutcome::retry) under a declared cap also becomes a copy, published at once.
+[`retry`](api:ruststream::runtime::HandlerOutcome::retry) under a declared cap above one also becomes a copy, published at once.
 Without a cap it holds the shard's checkpoint in front of the record, as [Checkpoints and delivery guarantees](checkpoints.md) shows.
 
 ## The cap and the dead-letter stream

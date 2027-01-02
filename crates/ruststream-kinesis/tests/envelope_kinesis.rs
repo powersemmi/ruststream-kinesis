@@ -578,15 +578,17 @@ async fn headers_are_read_only_when_asked_for_and_once() {
         .subscriber("lazy.tenanted")
         .assert_called(1)
         .settled(HandlerOutcome::ack());
+    // The harness writes each record in its subscription's envelope and reads it back once for
+    // `published`, so one read of each is not the delivery's.
     assert_eq!(
         plain.reads.load(Ordering::SeqCst),
-        0,
-        "the payload alone was read"
+        1,
+        "the delivery read the payload alone"
     );
     assert_eq!(
         tenanted.reads.load(Ordering::SeqCst),
-        1,
-        "the headers were read once"
+        2,
+        "the delivery read the headers once"
     );
     tb.shutdown().await.expect("the harness shuts down");
 }

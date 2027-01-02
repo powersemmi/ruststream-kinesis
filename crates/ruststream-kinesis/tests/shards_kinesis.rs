@@ -8,6 +8,8 @@
 //! Start one with `just brokers-up`, then:
 //! `KINESIS_TEST_ENDPOINT=http://127.0.0.1:4566 cargo test --all-features -- --test-threads=1`.
 
+use crate::raw_message::raw;
+use ruststream::runtime::PublishExt;
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::Arc;
@@ -23,8 +25,8 @@ use futures::future::BoxFuture;
 use tokio::sync::Notify;
 
 use ruststream::{
-    Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher, Settle,
-    StartAt, Subscriber, SubscriptionSource,
+    Broker, ConnectedBroker, HeaderMap, IncomingMessage, Settle, StartAt, Subscriber,
+    SubscriptionSource,
 };
 use ruststream_kinesis::{
     ConnectedKinesisBroker, KinesisBroker, KinesisPosition, KinesisPublisher, KinesisStream,
@@ -121,10 +123,10 @@ async fn publish_keyed(publisher: &KinesisPublisher, stream: &str, key: &str, pa
     let mut headers = HeaderMap::new();
     headers.insert(PARTITION_KEY_HEADER, key.to_owned());
     publisher
-        .publish(
-            OutgoingMessage::new(stream, payload.as_bytes()).with_headers(headers),
-            None,
-        )
+        .message(&raw(payload))
+        .to(stream)
+        .with_headers(headers)
+        .publish()
         .await
         .expect("publish succeeds");
 }
@@ -342,10 +344,9 @@ async fn a_split_hands_the_stream_to_the_children_once_the_parent_is_consumed() 
         .expect("subscription opens");
     let publisher = connected.publisher();
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"before-the-split".as_slice()),
-            None,
-        )
+        .message(&raw(b"before-the-split"))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
 
@@ -809,10 +810,9 @@ async fn a_child_shard_started_mid_run_reads_what_landed_before_its_reader() {
     .expect("subscription opens");
     let publisher = connected.publisher();
     publisher
-        .publish(
-            OutgoingMessage::new(&stream_name, b"before-the-split".as_slice()),
-            None,
-        )
+        .message(&raw(b"before-the-split"))
+        .to(&stream_name)
+        .publish()
         .await
         .expect("publish succeeds");
 

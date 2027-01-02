@@ -50,6 +50,9 @@ impl MessageHeaders for Refund {
 /// How long an unapproved refund waits before it is checked again.
 const RECHECK: Duration = Duration::from_secs(30);
 
+/// How long a short batch of orders waits for more.
+const FILL_WAIT: Duration = Duration::from_secs(1);
+
 // --8<-- [start:batches]
 /// Stores a batch of orders in one round-trip and settles the whole batch with one outcome.
 struct Digest;
@@ -70,7 +73,7 @@ fn service(broker: KinesisBroker) -> RustStream {
     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(broker, |b| {
         // The framework's step first, this crate's read setting after it.
         b.include(
-            subscriber(KinesisStream::new("orders"), Digest)
+            subscriber(KinesisStream::new("orders").batch_wait(FILL_WAIT), Digest)
                 .batch(nonzero!(500))
                 .build()
                 .poll_interval(Duration::from_millis(500)),
